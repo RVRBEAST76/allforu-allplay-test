@@ -4,25 +4,43 @@ import android.app.Activity
 import android.app.Dialog
 import android.content.Context
 import android.content.ContextWrapper
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import kotlinx.coroutines.runBlocking
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.Executors
 
 /**
- * Full-screen AllPlay setup page.
+ * Full-screen AllPlay control center.
  *
- * Movies / Series / Anime each keep separate language and quality choices.
- * The page is intentionally one persistent dialog opened from the plugin gear
- * or from the AllPlay settings card on Home.
+ * Everything lives inside this settings dialog:
+ *  - Movies / Series / Anime tabs with poster browser + search
+ *  - Title detail with poster, plot, season/episode (for series / anime)
+ *  - Language and quality chips
+ *  - Direct URL links list with a Play button next to every link
+ *  - Play opens the real CloudStream player with the required headers
  */
 object AllPlaySettings {
     fun show(context: Context?) {
@@ -64,33 +82,67 @@ private class AllPlaySettingsScreen(private val act: Activity) {
     private val C_CARD2 = Color.rgb(24, 36, 64)
     private val C_TEXT = Color.rgb(245, 248, 255)
     private val C_SUB = Color.rgb(154, 168, 199)
-    private val C_ACCENT = Color.rgb(87, 215, 255)
+    private val C_ACCENT = Color.rgb(63, 196, 255)
     private val C_ACCENT2 = Color.rgb(122, 132, 255)
     private val C_GOLD = Color.rgb(255, 209, 102)
     private val C_GREEN = Color.rgb(70, 224, 176)
     private val C_RED = Color.rgb(255, 107, 122)
 
     private var dialog: Dialog? = null
+    private var bodyHost: FrameLayout? = null
+
+    private val api = TmdbApi(AllPlaySecrets.tmdbApiKey)
+    private val io = Executors.newFixedThreadPool(4)
+    private val posterExecutor = Executors.newFixedThreadPool(4)
+    private val ui = Handler(Looper.getMainLooper())
+    private val posterCache = HashMap<String, Bitmap?>()
+
     private var selectedSection = AllPlayPrefs.SECTION_MOVIES
+    private var searchQuery = ""
 
-    private val selectedLangs = LinkedHashMap<String, LinkedHashSet<String>>()
-    private val selectedQuality = LinkedHashMap<String, String>()
+    private var catalogSeq = 0
+    private var detailSeq = 0
+    private var linkSeq = 0
 
-    private var prefsBox: LinearLayout? = null
-    private var statusText: TextView? = null
+    private var catalogGrid: LinearLayout? = null
+    private var catalogStatus: TextView? = null
+    private var searchEdit: EditText? = null
     private val tabViews = LinkedHashMap<String, TextView>()
 
-    fun show() {
-        for (section in AllPlayPrefs.sections) {
-            selectedLangs[section] = AllPlayPrefs.languages(act, section)
-            selectedQuality[section] = AllPlayPrefs.quality(act, section)
-        }
+    private var currentDetail: TmdbItem? = null
+    private var currentSeasonNumbers: List<Int> = emptyList()
+    private var currentEpisodes: List<TmdbEpisode> = emptyList()
+    private var selectedSeason = 1
+    private var selectedEpisode = 1
+    private var selectedLanguage = "Tamil"
+    private var selectedQuality = "Auto"
+    private var currentLinks: List<AllPlayLink> = emptyList()
 
+    private var detailPoster: ImageView? = null
+    private var detailTitle: TextView? = null
+    private var detailMeta: TextView? = null
+    private var detailGenres: TextView? = null
+    private var detailPlot: TextView? = null
+    private var seasonBox: LinearLayout? = null
+    private var episodeBox: LinearLayout? = null
+    private var languageBox: LinearLayout? = null
+    private var qualityBox: LinearLayout? = null
+    private var linksStatus: TextView? = null
+    private var linksList: LinearLayout? = null
+
+    fun show() {
         val root = buildRoot()
         val dlg = Dialog(act).apply {
             requestWindowFeature(Window.FEATURE_NO_TITLE)
             setContentView(root)
             setCanceledOnTouchOutside(false)
+            setOnDismissListener {
+                catalogSeq++
+                detailSeq++
+                linkSeq++
+                try { io.shutdownNow() } catch (_: Exception) {}
+                try { posterExecutor.shutdownNow() } catch (_: Exception) {}
+            }
         }
         dialog = dlg
         dlg.show()
@@ -98,10 +150,10 @@ private class AllPlaySettingsScreen(private val act: Activity) {
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT
         )
-        dlg.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+        dlg.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
         dlg.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-
-        renderPreferences()
+        showCatalog()
+        loadCatalog(selectedSection, "")
     }
 
     private fun buildRoot(): View {
@@ -111,27 +163,29 @@ private class AllPlaySettingsScreen(private val act: Activity) {
                 GradientDrawable.Orientation.TL_BR,
                 intArrayOf(C_BG, C_BG2)
             )
-            setPadding(dp(14), dp(12), dp(14), dp(10))
+            setPadding(dp(14), dp(12), dp(14), dp(8))
         }
-
         root.addView(header(), lpMatchWrap())
-        root.addView(tabs(), lpMatchWrap().apply { topMargin = dp(12) })
 
-        val scroll = ScrollView(act).apply {
-            isFillViewport = true
-            overScrollMode = View.OVER_SCROLL_NEVER
-        }
-        val content = LinearLayout(act).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(4), 0, dp(10))
-        }
-        content.addView(preferencesCard(), lpMatchWrap().apply { topMargin = dp(8) })
-        content.addView(sourceCard(), lpMatchWrap().apply { topMargin = dp(10) })
-        content.addView(infoCard(), lpMatchWrap().apply { topMargin = dp(10) })
-        scroll.addView(content)
-        root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        val host = FrameLayout(act)
+        bodyHost = host
+        root.addView(
+            host,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+                topMargin = dp(10)
+            }
+        )
 
-        root.addView(footer(), lpMatchWrap().apply { topMargin = dp(8) })
+        val footer = LinearLayout(act).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(6), 0, 0)
+        }
+        footer.addView(
+            label("Sources: MovieBox · LaMovie  ·  direct links + CloudStream player", 9.5f, C_SUB),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        root.addView(footer, lpMatchWrap())
         return root
     }
 
@@ -140,20 +194,20 @@ private class AllPlaySettingsScreen(private val act: Activity) {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val icon = label("▶", 22f, C_BG, true).apply {
+        val icon = label("▶", 21f, C_BG, true).apply {
             gravity = Gravity.CENTER
             background = GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
                 intArrayOf(C_ACCENT, C_ACCENT2)
             ).apply { cornerRadius = dp(13).toFloat() }
         }
-        row.addView(icon, LinearLayout.LayoutParams(dp(46), dp(46)))
+        row.addView(icon, LinearLayout.LayoutParams(dp(44), dp(44)))
 
         val titles = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }
         titles.addView(label("AllPlay", 21f, C_TEXT, true).apply {
             setPadding(dp(10), 0, 0, 0)
         })
-        titles.addView(label("Movies · Series · Anime · Multi-language engine", 10.5f, C_SUB).apply {
+        titles.addView(label("Search · Language · Direct Links · Play", 10f, C_SUB).apply {
             setPadding(dp(10), dp(2), 0, 0)
         })
         row.addView(titles, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -168,7 +222,53 @@ private class AllPlaySettingsScreen(private val act: Activity) {
         return row
     }
 
-    private fun tabs(): View {
+    // ------------------------------------------------------------- catalog
+
+    private fun showCatalog() {
+        detailSeq++
+        linkSeq++
+        catalogSeq++
+        currentDetail = null
+        currentLinks = emptyList()
+        bodyHost?.removeAllViews()
+        tabViews.clear()
+
+        val container = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }
+        container.addView(sectionTabs(), lpMatchWrap())
+        container.addView(searchRow(), lpMatchWrap().apply { topMargin = dp(10) })
+
+        val status = label("", 11f, C_SUB).apply {
+            setPadding(dp(4), dp(8), dp(4), dp(2))
+            maxLines = 2
+        }
+        catalogStatus = status
+        container.addView(status, lpMatchWrap())
+
+        val scroll = ScrollView(act).apply {
+            isFillViewport = true
+            overScrollMode = View.OVER_SCROLL_NEVER
+        }
+        val grid = LinearLayout(act).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(4), 0, dp(12))
+        }
+        catalogGrid = grid
+        scroll.addView(grid)
+        container.addView(
+            scroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        )
+        bodyHost?.addView(
+            container,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        updateTabs()
+    }
+
+    private fun sectionTabs(): View {
         val row = LinearLayout(act).apply {
             orientation = LinearLayout.HORIZONTAL
             background = rounded(C_CARD, 16f)
@@ -180,9 +280,12 @@ private class AllPlaySettingsScreen(private val act: Activity) {
                 setPadding(0, dp(9), 0, dp(9))
                 isClickable = true
                 setOnClickListener {
-                    selectedSection = section
-                    updateTabs()
-                    renderPreferences()
+                    if (selectedSection != section) {
+                        selectedSection = section
+                        searchQuery = ""
+                        showCatalog()
+                        loadCatalog(selectedSection, "")
+                    }
                 }
             }
             tabViews[section] = tab
@@ -193,7 +296,6 @@ private class AllPlaySettingsScreen(private val act: Activity) {
                 }
             )
         }
-        updateTabs()
         return row
     }
 
@@ -212,136 +314,786 @@ private class AllPlaySettingsScreen(private val act: Activity) {
         }
     }
 
-    private fun preferencesCard(): View {
-        val card = card()
-        card.addView(label("PREFERENCES · ${AllPlayPrefs.sectionLabel(selectedSection).uppercase()}", 11f, C_ACCENT, true))
-        card.addView(label("Used by the source engine to rank direct streams for this section.", 10.5f, C_SUB).apply {
-            setPadding(0, dp(4), 0, dp(2))
-        })
-        val box = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }
-        prefsBox = box
-        card.addView(box, lpMatchWrap())
-        return card
-    }
-
-    private fun renderPreferences() {
-        val box = prefsBox ?: return
-        box.removeAllViews()
-        val section = selectedSection
-        val selected = selectedLangs[section] ?: AllPlayPrefs.defaultLanguages().also {
-            selectedLangs[section] = it
-        }
-        val quality = selectedQuality[section] ?: "Auto"
-
-        box.addView(label("LANGUAGE / AUDIO", 10f, C_GOLD, true).apply {
-            setPadding(0, dp(10), 0, dp(2))
-        })
-        box.addView(
-            chipGrid(
-                items = AllPlayPrefs.languages,
-                columns = 3,
-                isSelected = { selected.contains(it) },
-                onClick = { lang ->
-                    if (selected.contains(lang)) {
-                        if (selected.size > 1) selected.remove(lang)
-                    } else {
-                        selected.add(lang)
-                    }
-                    renderPreferences()
-                }
-            ),
-            lpMatchWrap()
-        )
-
-        box.addView(label("QUALITY", 10f, C_GOLD, true).apply {
-            setPadding(0, dp(8), 0, dp(2))
-        })
-        box.addView(
-            chipGrid(
-                items = AllPlayPrefs.qualities,
-                columns = 3,
-                isSelected = { it == quality },
-                onClick = { q ->
-                    selectedQuality[section] = q
-                    renderPreferences()
-                }
-            ),
-            lpMatchWrap()
-        )
-    }
-
-    private fun sourceCard(): View {
-        val card = card()
-        val count = AllPlayEngine.sources().size
-        card.addView(label("SOURCE ENGINE", 11f, C_ACCENT, true))
-        card.addView(label("Adapters active: $count", 12f, if (count > 0) C_GREEN else C_GOLD, true).apply {
-            setPadding(0, dp(5), 0, dp(2))
-        })
-        card.addView(label("Metadata is automatic. Source adapters for Tamil, Spanish and other language sites will be registered here after the test repo is approved.", 10.5f, C_SUB).apply {
-            setPadding(0, dp(2), 0, 0)
-        })
-        return card
-    }
-
-    private fun infoCard(): View {
-        val card = card()
-        card.addView(label("ENGINE FLOW", 11f, C_ACCENT, true))
-        card.addView(label("1 · Pick a title from the catalog\n2 · Source adapters search their own site\n3 · Host resolver returns direct HLS / MP4\n4 · CloudStream player plays the selected language", 11f, C_SUB).apply {
-            setPadding(0, dp(6), 0, 0)
-            setLineSpacing(dp(2).toFloat(), 1f)
-        })
-        return card
-    }
-
-    private fun footer(): View {
+    private fun searchRow(): View {
         val row = LinearLayout(act).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val status = label("Ready", 10.5f, C_SUB).apply {
-            maxLines = 2
+        val edit = EditText(act).apply {
+            hint = "Search movie / series / anime..."
+            setHintTextColor(Color.rgb(105, 120, 152))
+            setTextColor(C_TEXT)
+            textSize = 13f
+            isSingleLine = true
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            background = rounded(C_CARD, 12f, Color.rgb(41, 58, 95))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setText(searchQuery)
+            setSelection(text.length)
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_SEARCH) {
+                    doSearch()
+                    true
+                } else false
+            }
         }
-        statusText = status
-        row.addView(status, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        searchEdit = edit
+        row.addView(
+            edit,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
 
-        val save = label("SAVE & APPLY", 12.5f, C_BG, true).apply {
+        val search = label("SEARCH", 11.5f, C_BG, true).apply {
             gravity = Gravity.CENTER
-            setPadding(dp(18), dp(11), dp(18), dp(11))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
             background = GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
-                intArrayOf(C_GREEN, C_ACCENT)
-            ).apply { cornerRadius = dp(14).toFloat() }
+                intArrayOf(C_ACCENT, C_ACCENT2)
+            ).apply { cornerRadius = dp(12).toFloat() }
             isClickable = true
-            setOnClickListener { saveAll() }
+            setOnClickListener { doSearch() }
         }
-        row.addView(save, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        row.addView(
+            search,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(8) }
+        )
         return row
     }
 
-    private fun saveAll() {
-        for (section in AllPlayPrefs.sections) {
-            AllPlayPrefs.setLanguages(
-                act,
-                section,
-                selectedLangs[section] ?: AllPlayPrefs.defaultLanguages()
-            )
-            AllPlayPrefs.setQuality(act, section, selectedQuality[section] ?: "Auto")
+    private fun doSearch() {
+        val q = searchEdit?.text?.toString()?.trim().orEmpty()
+        searchQuery = q
+        loadCatalog(selectedSection, q)
+    }
+
+    private fun loadCatalog(section: String, query: String) {
+        val seq = ++catalogSeq
+        val status = catalogStatus ?: return
+        val grid = catalogGrid ?: return
+        status.setTextColor(C_SUB)
+        status.text = if (query.isBlank()) {
+            "Loading ${AllPlayPrefs.sectionLabel(section)}…"
+        } else {
+            "Searching \"$query\"…"
         }
-        setStatus("Saved ✓ Reopen AllPlay Home to refresh", C_GREEN)
-        Toast.makeText(act, "AllPlay settings saved", Toast.LENGTH_SHORT).show()
+        grid.removeAllViews()
+
+        io.execute {
+            val items = try {
+                runBlocking {
+                    if (query.isBlank()) {
+                        api.home(section, 1)
+                    } else {
+                        api.search(query)
+                    }
+                }
+            } catch (e: Exception) {
+                emptyList()
+            }
+            val error = items.isEmpty()
+            ui.post {
+                if (seq != catalogSeq || dialog?.isShowing != true) return@post
+                val currentStatus = catalogStatus ?: return@post
+                val currentGrid = catalogGrid ?: return@post
+                if (items.isEmpty()) {
+                    currentStatus.setTextColor(C_GOLD)
+                    currentStatus.text = if (query.isBlank()) {
+                        "No titles loaded. Check the internet connection and try again."
+                    } else {
+                        "No results for \"$query\". Try the original English title."
+                    }
+                    return@post
+                }
+                val ordered = if (query.isBlank()) {
+                    items
+                } else {
+                    items.sortedByDescending { if (matchesSection(it, section)) 1 else 0 }
+                }
+                currentStatus.setTextColor(C_SUB)
+                currentStatus.text = if (query.isBlank()) {
+                    "${AllPlayPrefs.sectionLabel(section)} · ${ordered.size} titles"
+                } else {
+                    "Results for \"$query\" · ${ordered.size}"
+                }
+                renderCatalogGrid(currentGrid, ordered)
+            }
+        }
     }
 
-    private fun setStatus(text: String, color: Int) {
-        statusText?.text = text
-        statusText?.setTextColor(color)
+    private fun matchesSection(item: TmdbItem, section: String): Boolean = when (section) {
+        AllPlayPrefs.SECTION_MOVIES -> item.mediaType == "movie" && !item.isAnime
+        AllPlayPrefs.SECTION_SERIES -> item.mediaType == "tv" && !item.isAnime
+        AllPlayPrefs.SECTION_ANIME -> item.isAnime
+        else -> true
     }
 
-    // --------------------------------------------------------------- builders
+    private fun renderCatalogGrid(grid: LinearLayout, items: List<TmdbItem>) {
+        grid.removeAllViews()
+        var index = 0
+        while (index < items.size) {
+            val row = LinearLayout(act).apply {
+                orientation = LinearLayout.HORIZONTAL
+                weightSum = 2f
+            }
+            for (col in 0 until 2) {
+                val item = items.getOrNull(index + col)
+                if (item == null) {
+                    row.addView(View(act), LinearLayout.LayoutParams(0, 1, 1f))
+                    continue
+                }
+                val card = posterCard(item)
+                row.addView(
+                    card,
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        setMargins(dp(4), dp(4), dp(4), dp(4))
+                    }
+                )
+            }
+            grid.addView(row, lpMatchWrap())
+            index += 2
+        }
+    }
 
-    private fun card(): LinearLayout = LinearLayout(act).apply {
-        orientation = LinearLayout.VERTICAL
-        background = rounded(C_CARD, 18f, Color.rgb(31, 46, 78))
-        setPadding(dp(14), dp(13), dp(14), dp(13))
+    private fun posterCard(item: TmdbItem): View {
+        val card = LinearLayout(act).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(C_CARD, 14f, Color.rgb(31, 46, 78))
+            setPadding(dp(7), dp(7), dp(7), dp(8))
+            isClickable = true
+            setOnClickListener { showDetail(item) }
+        }
+        val image = ImageView(act).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = rounded(C_CARD2, 10f)
+            setPadding(0, 0, 0, 0)
+        }
+        card.addView(
+            image,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(168)
+            )
+        )
+        loadPoster(image, posterUrl(item))
+
+        card.addView(label(item.title, 11.5f, C_TEXT, true).apply {
+            setPadding(dp(2), dp(7), dp(2), 0)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }, lpMatchWrap())
+
+        val kind = when {
+            item.isAnime -> "Anime"
+            item.mediaType == "tv" -> "Series"
+            else -> "Movie"
+        }
+        val meta = buildString {
+            append(kind)
+            item.year?.let { append(" · ").append(it) }
+            if (item.rating > 0.0) append(" · ⭐ ").append(String.format("%.1f", item.rating))
+        }
+        card.addView(label(meta, 9.5f, C_SUB).apply {
+            setPadding(dp(2), dp(3), dp(2), 0)
+        }, lpMatchWrap())
+        return card
+    }
+
+    private fun posterUrl(item: TmdbItem): String =
+        if (item.posterPath.isBlank()) "" else "https://image.tmdb.org/t/p/w500${item.posterPath}"
+
+    private fun backdropUrl(item: TmdbItem): String =
+        if (item.backdropPath.isBlank()) posterUrl(item) else "https://image.tmdb.org/t/p/w780${item.backdropPath}"
+
+    private fun loadPoster(view: ImageView, url: String) {
+        if (url.isBlank()) {
+            view.setImageDrawable(null)
+            return
+        }
+        view.tag = url
+        val cached = synchronized(posterCache) { posterCache[url] }
+        if (cached != null) {
+            view.setImageBitmap(cached)
+            return
+        }
+        view.setImageDrawable(null)
+        posterExecutor.execute {
+            val bitmap = try {
+                val conn = URL(url).openConnection() as HttpURLConnection
+                conn.connectTimeout = 15000
+                conn.readTimeout = 15000
+                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AllPlay")
+                conn.inputStream.use { BitmapFactory.decodeStream(it) }
+            } catch (_: Throwable) {
+                null
+            }
+            if (bitmap != null) {
+                synchronized(posterCache) {
+                    if (posterCache.size > 140) posterCache.clear()
+                    posterCache[url] = bitmap
+                }
+            }
+            ui.post {
+                if (view.tag == url && bitmap != null && dialog?.isShowing == true) {
+                    view.setImageBitmap(bitmap)
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------- detail
+
+    private fun showDetail(item: TmdbItem) {
+        catalogSeq++
+        detailSeq++
+        linkSeq++
+        currentDetail = item
+        currentSeasonNumbers = emptyList()
+        currentEpisodes = emptyList()
+        currentLinks = emptyList()
+        selectedSeason = 1
+        selectedEpisode = 1
+        val section = sectionFor(item)
+        selectedLanguage = AllPlayPrefs.languages(act, section).firstOrNull() ?: "Tamil"
+        selectedQuality = AllPlayPrefs.quality(act, section)
+
+        val container = buildDetailView()
+        bodyHost?.removeAllViews()
+        bodyHost?.addView(
+            container,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        updateDetailHeader()
+        renderSeasonChips()
+        renderEpisodeChips()
+        renderLanguageChips()
+        renderQualityChips()
+        setLinksStatus("Searching sources for $selectedLanguage…", C_GOLD)
+        linksList?.removeAllViews()
+
+        findLinks()
+        loadDetailMeta(item)
+    }
+
+    private fun buildDetailView(): View {
+        val container = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }
+        val top = LinearLayout(act).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val back = label("‹ BACK", 11.5f, C_ACCENT, true).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = rounded(C_CARD2, 11f, Color.rgb(44, 61, 98))
+            isClickable = true
+            setOnClickListener {
+                showCatalog()
+                loadCatalog(selectedSection, searchQuery)
+            }
+        }
+        top.addView(back, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        top.addView(label("  TITLE DETAILS", 10.5f, C_SUB, true), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        container.addView(top, lpMatchWrap())
+
+        val scroll = ScrollView(act).apply {
+            isFillViewport = true
+            overScrollMode = View.OVER_SCROLL_NEVER
+        }
+        val content = LinearLayout(act).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(10), 0, dp(14))
+        }
+
+        val hero = LinearLayout(act).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.TOP
+        }
+        val poster = ImageView(act).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = rounded(C_CARD2, 12f)
+        }
+        detailPoster = poster
+        hero.addView(poster, LinearLayout.LayoutParams(dp(108), dp(162)))
+
+        val right = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }
+        val title = label("", 18f, C_TEXT, true)
+        detailTitle = title
+        right.addView(title, lpMatchWrap())
+        val meta = label("", 11f, C_ACCENT, true).apply {
+            setPadding(0, dp(5), 0, 0)
+        }
+        detailMeta = meta
+        right.addView(meta, lpMatchWrap())
+        val genres = label("", 10.5f, C_SUB).apply {
+            setPadding(0, dp(4), 0, 0)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        detailGenres = genres
+        right.addView(genres, lpMatchWrap())
+        hero.addView(
+            right,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(12)
+            }
+        )
+        content.addView(hero, lpMatchWrap())
+
+        val plot = label("", 11.5f, C_SUB).apply {
+            setPadding(0, dp(10), 0, 0)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            maxLines = 6
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        detailPlot = plot
+        content.addView(plot, lpMatchWrap())
+
+        val season = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }
+        seasonBox = season
+        content.addView(season, lpMatchWrap())
+
+        val episode = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }
+        episodeBox = episode
+        content.addView(episode, lpMatchWrap())
+
+        val language = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }
+        languageBox = language
+        content.addView(language, lpMatchWrap())
+
+        val quality = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }
+        qualityBox = quality
+        content.addView(quality, lpMatchWrap())
+
+        val links = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }
+        val status = label("DIRECT LINKS", 11f, C_ACCENT, true).apply {
+            setPadding(0, dp(12), 0, dp(2))
+            maxLines = 2
+        }
+        linksStatus = status
+        links.addView(status, lpMatchWrap())
+        val list = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }
+        linksList = list
+        links.addView(list, lpMatchWrap())
+        content.addView(links, lpMatchWrap())
+
+        scroll.addView(content)
+        container.addView(
+            scroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        )
+        return container
+    }
+
+    private fun updateDetailHeader() {
+        val item = currentDetail ?: return
+        detailTitle?.text = item.title
+        val kind = when {
+            item.isAnime -> "Anime"
+            item.mediaType == "tv" -> "Series"
+            else -> "Movie"
+        }
+        val meta = buildString {
+            append(kind)
+            item.year?.let { append(" · ").append(it) }
+            if (item.rating > 0.0) append(" · ⭐ ").append(String.format("%.1f", item.rating))
+            if (item.originalLanguage.isNotBlank()) append(" · ").append(item.originalLanguage.uppercase())
+        }
+        detailMeta?.text = meta
+        detailGenres?.text = if (item.genres.isEmpty()) "" else item.genres.joinToString(" · ")
+        detailPlot?.text = item.overview.ifBlank {
+            if (item.mediaType == "tv" || item.isAnime) "Loading story and episodes…" else "No overview available."
+        }
+        detailPoster?.let { loadPoster(it, posterUrl(item)) }
+    }
+
+    private fun loadDetailMeta(item: TmdbItem) {
+        val seq = detailSeq
+        io.execute {
+            val meta = try {
+                runBlocking { api.meta(item.mediaType, item.id, item.isAnime) }
+            } catch (_: Exception) {
+                null
+            }
+            var episodes: List<TmdbEpisode> = emptyList()
+            var seasonNumbers: List<Int> = emptyList()
+            if (meta != null && meta.item.mediaType == "tv") {
+                seasonNumbers = meta.seasonNumbers
+                val firstSeason = seasonNumbers.firstOrNull { it > 0 } ?: seasonNumbers.firstOrNull()
+                if (firstSeason != null) {
+                    episodes = try {
+                        runBlocking { api.seasonEpisodes(item.id, firstSeason) }
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                }
+            }
+            ui.post {
+                if (seq != detailSeq || currentDetail?.id != item.id || dialog?.isShowing != true) return@post
+                if (meta != null) {
+                    currentDetail = meta.item
+                    updateDetailHeader()
+                } else {
+                    detailPlot?.text = item.overview.ifBlank { "No overview available." }
+                }
+                if (meta != null && meta.item.mediaType == "tv") {
+                    val firstSeason = seasonNumbers.firstOrNull { it > 0 } ?: seasonNumbers.firstOrNull() ?: 1
+                    currentSeasonNumbers = seasonNumbers
+                    selectedSeason = firstSeason
+                    currentEpisodes = episodes
+                    val firstEpisode = episodes.firstOrNull()?.episode ?: 1
+                    val changed = selectedEpisode != firstEpisode || selectedSeason != firstSeason
+                    selectedEpisode = firstEpisode
+                    renderSeasonChips()
+                    renderEpisodeChips()
+                    if (changed) findLinks()
+                }
+            }
+        }
+    }
+
+    private fun renderSeasonChips() {
+        val box = seasonBox ?: return
+        box.removeAllViews()
+        val item = currentDetail ?: return
+        if (item.mediaType != "tv") return
+        box.addView(label("SEASON", 10.5f, C_GOLD, true).apply {
+            setPadding(0, dp(12), 0, dp(4))
+        }, lpMatchWrap())
+        if (currentSeasonNumbers.isEmpty()) {
+            box.addView(label("Season 1", 11f, C_TEXT, true).apply {
+                setPadding(0, dp(4), 0, dp(2))
+            }, lpMatchWrap())
+            return
+        }
+        val pairs = currentSeasonNumbers.map { it.toString() to "Season $it" }
+        box.addView(
+            chipScroll(pairs, selectedSeason.toString()) { value ->
+                val season = value.toIntOrNull() ?: return@chipScroll
+                if (season != selectedSeason) {
+                    selectedSeason = season
+                    selectedEpisode = 1
+                    currentEpisodes = emptyList()
+                    renderSeasonChips()
+                    renderEpisodeChips()
+                    setLinksStatus("Searching Season $selectedSeason Episode $selectedEpisode…", C_GOLD)
+                    linksList?.removeAllViews()
+                    loadSeasonEpisodes(season)
+                    findLinks()
+                }
+            },
+            lpMatchWrap()
+        )
+    }
+
+    private fun loadSeasonEpisodes(season: Int) {
+        val item = currentDetail ?: return
+        val seq = detailSeq
+        io.execute {
+            val eps = try {
+                runBlocking { api.seasonEpisodes(item.id, season) }
+            } catch (_: Exception) {
+                emptyList()
+            }
+            ui.post {
+                if (seq != detailSeq || currentDetail?.id != item.id || selectedSeason != season || dialog?.isShowing != true) return@post
+                currentEpisodes = eps
+                selectedEpisode = eps.firstOrNull()?.episode ?: 1
+                renderEpisodeChips()
+                if (eps.isNotEmpty()) findLinks()
+            }
+        }
+    }
+
+    private fun renderEpisodeChips() {
+        val box = episodeBox ?: return
+        box.removeAllViews()
+        val item = currentDetail ?: return
+        if (item.mediaType != "tv") return
+        box.addView(label("EPISODE", 10.5f, C_GOLD, true).apply {
+            setPadding(0, dp(10), 0, dp(4))
+        }, lpMatchWrap())
+        if (currentEpisodes.isEmpty()) {
+            box.addView(label("Episode $selectedEpisode", 11f, C_TEXT, true).apply {
+                setPadding(0, dp(4), 0, dp(2))
+            }, lpMatchWrap())
+            return
+        }
+        val pairs = currentEpisodes.map { ep -> ep.episode.toString() to "E${ep.episode}" }
+        box.addView(
+            chipScroll(pairs, selectedEpisode.toString()) { value ->
+                val ep = value.toIntOrNull() ?: return@chipScroll
+                if (ep != selectedEpisode) {
+                    selectedEpisode = ep
+                    renderEpisodeChips()
+                    setLinksStatus("Searching Season $selectedSeason Episode $ep…", C_GOLD)
+                    linksList?.removeAllViews()
+                    findLinks()
+                }
+            },
+            lpMatchWrap()
+        )
+        val current = currentEpisodes.firstOrNull { it.episode == selectedEpisode }
+        val name = current?.name?.takeIf { it.isNotBlank() }
+        if (name != null) {
+            box.addView(label(name, 10.5f, C_SUB).apply {
+                setPadding(0, dp(5), 0, 0)
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            }, lpMatchWrap())
+        }
+    }
+
+    private fun renderLanguageChips() {
+        val box = languageBox ?: return
+        box.removeAllViews()
+        box.addView(label("LANGUAGE / AUDIO", 10.5f, C_GOLD, true).apply {
+            setPadding(0, dp(10), 0, dp(4))
+        }, lpMatchWrap())
+        box.addView(
+            chipGrid(
+                items = AllPlayPrefs.languages,
+                columns = 3,
+                isSelected = { it == selectedLanguage },
+                onClick = { lang ->
+                    selectedLanguage = lang
+                    currentDetail?.let {
+                        AllPlayPrefs.setLanguages(act, sectionFor(it), linkedSetOf(lang))
+                    }
+                    renderLanguageChips()
+                    setLinksStatus("Searching sources for $selectedLanguage…", C_GOLD)
+                    linksList?.removeAllViews()
+                    findLinks()
+                }
+            ),
+            lpMatchWrap()
+        )
+    }
+
+    private fun renderQualityChips() {
+        val box = qualityBox ?: return
+        box.removeAllViews()
+        box.addView(label("QUALITY", 10.5f, C_GOLD, true).apply {
+            setPadding(0, dp(8), 0, dp(4))
+        }, lpMatchWrap())
+        box.addView(
+            chipGrid(
+                items = AllPlayPrefs.qualities,
+                columns = 3,
+                isSelected = { it == selectedQuality },
+                onClick = { q ->
+                    if (q != selectedQuality) {
+                        selectedQuality = q
+                        currentDetail?.let {
+                            AllPlayPrefs.setQuality(act, sectionFor(it), q)
+                        }
+                        renderQualityChips()
+                        if (currentLinks.isNotEmpty()) renderLinks()
+                    }
+                }
+            ),
+            lpMatchWrap()
+        )
+    }
+
+    private fun sectionFor(item: TmdbItem): String = when {
+        item.isAnime -> AllPlayPrefs.SECTION_ANIME
+        item.mediaType == "movie" -> AllPlayPrefs.SECTION_MOVIES
+        else -> AllPlayPrefs.SECTION_SERIES
+    }
+
+    // --------------------------------------------------------------- links
+
+    private fun findLinks() {
+        val item = currentDetail ?: return
+        val seq = ++linkSeq
+        val lang = selectedLanguage
+        val quality = selectedQuality
+        val season = selectedSeason
+        val episode = selectedEpisode
+        val request = AllPlayRequest(
+            tmdbId = item.id,
+            mediaType = item.mediaType,
+            title = item.title,
+            originalTitle = item.originalTitle,
+            year = item.year,
+            season = if (item.mediaType == "tv") season else null,
+            episode = if (item.mediaType == "tv") episode else null,
+            languages = linkedSetOf(lang),
+            quality = quality,
+            isAnime = item.isAnime
+        )
+        io.execute {
+            val links = try {
+                runBlocking { AllPlayEngine.resolve(request) }
+            } catch (_: Exception) {
+                emptyList()
+            }
+            ui.post {
+                if (seq != linkSeq || currentDetail?.id != item.id || dialog?.isShowing != true) return@post
+                currentLinks = links
+                renderLinks()
+            }
+        }
+    }
+
+    private fun setLinksStatus(text: String, color: Int) {
+        linksStatus?.text = text
+        linksStatus?.setTextColor(color)
+    }
+
+    private fun renderLinks() {
+        val list = linksList ?: return
+        list.removeAllViews()
+        val all = currentLinks
+        if (all.isEmpty()) {
+            setLinksStatus("No direct links found · $selectedLanguage", C_GOLD)
+            list.addView(label(
+                "Try another language, or switch to the movie/series and try again. Links come from MovieBox / LaMovie.",
+                10.5f, C_SUB
+            ).apply {
+                setPadding(0, dp(4), 0, 0)
+                setLineSpacing(dp(2).toFloat(), 1f)
+            }, lpMatchWrap())
+            return
+        }
+        val matching = all.filter { link ->
+            link.language.isBlank() || languageMatches(link.language, selectedLanguage)
+        }
+        val show = if (matching.isNotEmpty()) matching else all
+        val sorted = show.sortedWith(
+            compareByDescending<AllPlayLink> { qualityRank(it.quality) }
+                .thenByDescending { linkQualityMatches(it.quality, selectedQuality) }
+        )
+        if (matching.isNotEmpty()) {
+            setLinksStatus("DIRECT LINKS · ${selectedLanguage.uppercase()} · ${sorted.size}", C_GREEN)
+        } else {
+            val langs = all.map { it.language }.filter { it.isNotBlank() }.distinct().joinToString(", ")
+            setLinksStatus("No $selectedLanguage link · available: $langs", C_GOLD)
+        }
+        for (link in sorted) {
+            list.addView(linkCard(link), lpMatchWrap().apply { topMargin = dp(8) })
+        }
+    }
+
+    private fun linkCard(link: AllPlayLink): View {
+        val card = LinearLayout(act).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(C_CARD, 14f, Color.rgb(31, 46, 78))
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+        }
+        val textCol = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }
+        val title = buildString {
+            append(link.sourceName.ifBlank { "AllPlay" })
+            if (link.label.isNotBlank()) append(" · ").append(link.label)
+            if (link.language.isNotBlank() && !link.label.contains(link.language, true)) {
+                append(" · ").append(link.language)
+            }
+        }
+        textCol.addView(label(title, 11.5f, C_TEXT, true), lpMatchWrap())
+        textCol.addView(label(link.url, 9.5f, C_SUB).apply {
+            setPadding(0, dp(3), 0, 0)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setTextIsSelectable(true)
+        }, lpMatchWrap())
+        card.addView(
+            textCol,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+        )
+        val play = label("▶ PLAY", 11.5f, C_BG, true).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(11), dp(12), dp(11))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(C_GREEN, C_ACCENT)
+            ).apply { cornerRadius = dp(12).toFloat() }
+            isClickable = true
+            setOnClickListener { play(link) }
+        }
+        card.addView(play, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        return card
+    }
+
+    private fun play(link: AllPlayLink) {
+        val title = currentDetail?.let { "${it.title}${if (it.mediaType == "tv") " · S${selectedSeason} E$selectedEpisode" else ""}" }
+            ?: "AllPlay"
+        try {
+            dialog?.dismiss()
+            AllPlayPlayer.play(act, link, title)
+        } catch (t: Throwable) {
+            Toast.makeText(act, "Playback failed: ${t.message ?: "unknown"}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun languageMatches(label: String, wanted: String): Boolean {
+        val l = label.trim().lowercase()
+        val w = wanted.trim().lowercase()
+        if (w.isEmpty() || w == "multi" || w == "auto") return true
+        if (l.contains(w)) return true
+        if (w == "english" && (l.contains("original") || l == "en")) return true
+        if (w == "japanese" && l.contains("original")) return true
+        return false
+    }
+
+    private fun qualityRank(value: String): Int {
+        val q = value.lowercase()
+        return when {
+            q.contains("2160") || q.contains("4k") || q.contains("uhd") -> 5
+            q.contains("1080") || q.contains("fhd") -> 4
+            q.contains("720") || q.contains("hd") -> 3
+            q.contains("480") || q.contains("sd") -> 2
+            else -> 1
+        }
+    }
+
+    private fun linkQualityMatches(value: String, wanted: String): Int =
+        if (wanted != "Auto" && value.equals(wanted, true)) 1 else 0
+
+    // ------------------------------------------------------------- builders
+
+    private fun chipScroll(
+        items: List<Pair<String, String>>,
+        selectedValue: String,
+        onClick: (String) -> Unit
+    ): View {
+        val scroll = HorizontalScrollView(act).apply {
+            isHorizontalScrollBarEnabled = false
+        }
+        val row = LinearLayout(act).apply { orientation = LinearLayout.HORIZONTAL }
+        for ((value, text) in items) {
+            val active = value == selectedValue
+            val chip = label(text, 11f, if (active) C_BG else C_TEXT, active).apply {
+                gravity = Gravity.CENTER
+                setPadding(dp(11), dp(8), dp(11), dp(8))
+                background = if (active) {
+                    GradientDrawable(
+                        GradientDrawable.Orientation.TL_BR,
+                        intArrayOf(C_ACCENT, C_ACCENT2)
+                    ).apply { cornerRadius = dp(11).toFloat() }
+                } else {
+                    rounded(C_CARD2, 11f, Color.rgb(44, 61, 98))
+                }
+                isClickable = true
+                setOnClickListener { onClick(value) }
+            }
+            row.addView(
+                chip,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { setMargins(dp(3), 0, dp(3), 0) }
+            )
+        }
+        scroll.addView(row)
+        return scroll
     }
 
     private fun chipGrid(
@@ -364,9 +1116,9 @@ private class AllPlaySettingsScreen(private val act: Activity) {
                     continue
                 }
                 val active = isSelected(item)
-                val chip = label(item, 11.5f, if (active) C_BG else C_TEXT, active).apply {
+                val chip = label(item, 11f, if (active) C_BG else C_TEXT, active).apply {
                     gravity = Gravity.CENTER
-                    setPadding(dp(6), dp(9), dp(6), dp(9))
+                    setPadding(dp(6), dp(8), dp(6), dp(8))
                     background = if (active) {
                         GradientDrawable(
                             GradientDrawable.Orientation.TL_BR,

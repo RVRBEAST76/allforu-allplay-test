@@ -15,6 +15,11 @@ class AllPlayPlugin : Plugin() {
             openSettings = { ctx -> AllPlaySettings.show(ctx) }
         } catch (_: Exception) {
         }
+        try {
+            AllPlayEngine.register(MovieBoxSourceAdapter(context))
+            AllPlayEngine.register(LaMovieSourceAdapter(context))
+        } catch (_: Exception) {
+        }
         registerMainAPI(AllPlayProvider())
     }
 }

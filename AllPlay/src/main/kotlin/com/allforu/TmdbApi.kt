@@ -40,6 +40,11 @@ data class TmdbDetail(
     val seasons: List<TmdbSeason>
 )
 
+data class TmdbSeriesMeta(
+    val item: TmdbItem,
+    val seasonNumbers: List<Int>
+)
+
 /**
  * Thin TMDB v3 client.  Both a normal v3 API key and a v4 Read Access Token
  * (JWT) are accepted from the AllPlay settings page.
@@ -179,6 +184,60 @@ class TmdbApi(private val key: String) {
             }
         }
         return TmdbDetail(item, seasons)
+    }
+
+    /**
+     * Lightweight metadata fetch used by the in-settings browser.  It does not
+     * download every season (which is slow for long series); season episodes are
+     * loaded only when the user opens a series or picks a season.
+     */
+    suspend fun meta(mediaType: String, id: Int, animeHint: Boolean = false): TmdbSeriesMeta {
+        if (mediaType == "movie") {
+            val root = get(
+                "/movie/$id",
+                mapOf(
+                    "language" to "en-US",
+                    "append_to_response" to "credits,external_ids"
+                )
+            )
+            val item = parseItem(root, "movie", animeHint)
+                ?: throw RuntimeException("TMDB movie $id could not be parsed")
+            return TmdbSeriesMeta(item, emptyList())
+        }
+        val root = get(
+            "/tv/$id",
+            mapOf(
+                "language" to "en-US",
+                "append_to_response" to "credits,external_ids"
+            )
+        )
+        val item = parseItem(root, "tv", animeHint)
+            ?: throw RuntimeException("TMDB series $id could not be parsed")
+        val seasons = root.path("seasons").array().mapNotNull { seasonNode ->
+            val number = seasonNode.int("season_number") ?: return@mapNotNull null
+            val count = seasonNode.int("episode_count") ?: 0
+            if (count <= 0) return@mapNotNull null
+            number
+        }.filter { it > 0 }.distinct().sorted()
+        return TmdbSeriesMeta(item, seasons)
+    }
+
+    suspend fun seasonEpisodes(id: Int, season: Int): List<TmdbEpisode> {
+        val root = get(
+            "/tv/$id/season/$season",
+            mapOf("language" to "en-US")
+        )
+        return root.path("episodes").array().mapNotNull { ep ->
+            val epNo = ep.int("episode_number") ?: return@mapNotNull null
+            TmdbEpisode(
+                season = season,
+                episode = epNo,
+                name = ep.text("name").ifBlank { "Episode $epNo" },
+                overview = ep.text("overview"),
+                stillPath = ep.text("still_path"),
+                airDate = ep.text("air_date")
+            )
+        }
     }
 
     private fun parseItem(

@@ -61,9 +61,7 @@ class AllPlayProvider : MainAPI() {
     override val hasQuickSearch = true
 
     override val mainPage = listOf(
-        mainPage(AllPlayPrefs.SECTION_MOVIES, "🎬 Movies", true),
-        mainPage(AllPlayPrefs.SECTION_SERIES, "📺 Series", true),
-        mainPage(AllPlayPrefs.SECTION_ANIME, "🌸 Anime", true)
+        mainPage("allplay", "AllPlay", true)
     )
 
     private data class ItemRef(
@@ -85,25 +83,13 @@ class AllPlayProvider : MainAPI() {
     // --------------------------------------------------------------- home
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val items = try {
-            TmdbApi(AllPlaySecrets.tmdbApiKey).home(request.data, page)
-        } catch (e: Exception) {
-            return newHomePageResponse(
-                request,
-                listOf(errorCard("TMDB", e.message ?: "Request failed")),
-                false
-            )
+        // AllPlay has no separate Home catalogue.  Opening the plugin goes
+        // straight to the full-screen settings control center; the single card
+        // remains as a fallback if a CloudStream build ignores the dialog call.
+        if (page == 1) {
+            try { openSettings() } catch (_: Exception) {}
         }
-
-        val out = ArrayList<SearchResponse>()
-        if (page == 1 && request.data == AllPlayPrefs.SECTION_MOVIES) {
-            out.add(settingsCard())
-        }
-        out.addAll(items.mapNotNull { it.toSearchResponse() })
-        if (out.isEmpty()) {
-            out.add(errorCard("No titles found", "TMDB returned an empty page"))
-        }
-        return newHomePageResponse(request, out, items.isNotEmpty())
+        return newHomePageResponse(request, listOf(settingsCard()), false)
     }
 
     // --------------------------------------------------------------- search
@@ -132,21 +118,25 @@ class AllPlayProvider : MainAPI() {
 
         val ref = decodeItemRef(url) ?: return null
 
-        val detail = try {
-            TmdbApi(AllPlaySecrets.tmdbApiKey).detail(ref.mediaType, ref.id, ref.isAnime)
+        val api = TmdbApi(AllPlaySecrets.tmdbApiKey)
+        val meta = try {
+            api.meta(ref.mediaType, ref.id, ref.isAnime)
         } catch (e: Exception) {
             return errorLoadResponse(e.message ?: "TMDB request failed", url)
         }
-        val item = detail.item
+        val item = meta.item
 
         if (ref.mediaType == "tv") {
             val episodes = ArrayList<Episode>()
-            for (season in detail.seasons) {
-                for (ep in season.episodes) {
+            // Keep the CloudStream fallback details page fast.  The full
+            // season/episode list lives in the in-settings browser.
+            for (seasonNo in meta.seasonNumbers.take(2)) {
+                val seasonEps = try { api.seasonEpisodes(item.id, seasonNo) } catch (_: Exception) { emptyList() }
+                for (ep in seasonEps) {
                     val epRef = encodeStreamRef(
                         mediaType = "tv",
                         id = item.id,
-                        season = season.season,
+                        season = seasonNo,
                         episode = ep.episode,
                         isAnime = item.isAnime,
                         title = item.title,
@@ -155,7 +145,7 @@ class AllPlayProvider : MainAPI() {
                     episodes.add(
                         newEpisode(epRef, initializer = {
                             this.name = ep.name.ifBlank { "Episode ${ep.episode}" }
-                            this.season = season.season
+                            this.season = seasonNo
                             this.episode = ep.episode
                         }, fix = false)
                     )
@@ -303,7 +293,7 @@ class AllPlayProvider : MainAPI() {
     private suspend fun settingsLoadResponse(url: String): LoadResponse =
         newMovieLoadResponse("AllPlay Settings", url, TvType.Movie, SETTINGS_REF) {
             this.posterUrl = ICON_URL
-            this.plot = "Movies, Series and Anime preferences. Choose languages and quality, then save. Source adapters will be added in the next test build."
+            this.plot = "Search movies, series and anime inside AllPlay settings, pick a language and quality, then play any direct link with one tap."
         }
 
     private suspend fun errorLoadResponse(message: String, url: String): LoadResponse =

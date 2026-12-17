@@ -13,38 +13,49 @@ https://raw.githubusercontent.com/RVRBEAST76/allforu-allplay-test/main/repo.json
 The repo is public-but-unlisted so CloudStream can fetch the raw `.cs3`.
 Do not share this URL until the final live release.
 
-## What is in test build v2
+## What is in test build v3
 
 - Plugin name: **AllPlay Test** (working name — final name can be changed)
-- Full-screen premium setup page:
-  - Movies / Series / Anime tabs
-  - Separate language and quality preferences per tab
-  - Save & Apply
-  - No API key screen — metadata runs automatically in the background
-- Built-in metadata service: no user key needed
-- Home rails: Movies, Series, Anime
-- Full title search
-- Movie details, poster, plot, year, rating, genres
-- Series details with real seasons + episodes
-- Source-engine scaffold:
-  - Source adapter interface, host resolver hook, language/quality ranking
-  - 0 adapters registered in v2 (no direct links yet)
+- **No separate Home catalogue / Home rails.** Everything is inside the
+  full-screen AllPlay settings page.
+- In-settings browser:
+  - Movies / Series / Anime tabs with TMDB poster grid
+  - Search bar for movie / series / anime
+  - Click a poster/title → title details (poster, plot, year, rating, genres)
+  - Series/Anime season + episode chips
+  - Language chips (Tamil, English, Hindi, Telugu, Malayalam, Kannada,
+    Spanish, Japanese, Korean, Multi)
+  - Quality chips (Auto, 480p, 720p, 1080p, 4K)
+  - Selecting a language immediately loads direct URL links
+  - Every URL row has a **▶ PLAY** button right beside it
+- Real source adapters registered in v3:
+  - **MovieBox** — Tamil / Indian languages + English / original audio
+  - **LaMovie** — Spanish movies / series / anime
+- Play launches the real CloudStream player with the link's headers
+  (`Referer` / `User-Agent`) so MovieBox CDN links play.
+- Metadata uses the built-in hidden TMDB key; no API key input.
+- Fallback details page in CloudStream is now lightweight (does not fetch all
+  seasons at once).
 
-## How to test v2
+## How to test v3
 
-1. Add the repository URL above in CloudStream.
-2. Install / update **AllPlay Test**.
-3. Open **Settings** (gear icon or the AllPlay Settings card).
-4. Pick languages and quality for each tab, tap **SAVE & APPLY**.
-5. Reopen Home and test Movies / Series / Anime rails, search and details.
-6. Playback currently returns no links until source adapters are added.
+1. Add the repository URL above in CloudStream (or update the existing repo).
+2. Install / update **AllPlay Test** to version 3.
+3. Open **Settings** (gear icon) or open the AllPlay plugin.
+4. In the settings page use **Movies / Series / Anime** tabs and the search bar.
+5. Click a poster/title to open details.
+6. Select a language (e.g. **Tamil**); direct URL links appear in the list.
+7. Tap **▶ PLAY** beside a link; CloudStream player should open and play.
+8. If any detail/link/play error happens, share the CloudStream log.
 
-## Needed for test build v3 (playback)
+## Notes / limits
 
-1. 2–3 source site URLs (Tamil / Spanish / Anime) that should be supported.
-2. One sample title page + one sample player/direct-link page per site.
-3. Language priority (e.g. Tamil → English → Multi).
-4. Confirm the final plugin name (AllPlay is only the working title).
+- MovieBox links are multi-language; e.g. Tamil titles can expose
+  `Tamil (Original)` and `Tamil` tracks.
+- Some titles are not present in MovieBox/LaMovie or may not have the selected
+  language; the UI shows available languages as a fallback.
+- LaMovie links use CloudStream's built-in extractor registry.
+- This test build is still unlisted; do not treat it as the final live plugin.
 
 ## Build
 
@@ -52,5 +63,5 @@ Do not share this URL until the final live release.
 ANDROID_HOME=/opt/android-sdk gradle :AllPlay:assembleRelease
 ```
 
-Package output: `builds/AllPlay-v2.cs3`
+Package output: `builds/AllPlay-v3.cs3`
 Index: `plugins.json`
