@@ -1,0 +1,26 @@
+[
+  {
+    "version": 1,
+    "internalName": "AllPlay",
+    "name": "AllPlay Test",
+    "pluginClassName": "com.allforu.AllPlayPlugin",
+    "status": 1,
+    "apiVersion": 1,
+    "language": "en",
+    "authors": [
+      "AllForU"
+    ],
+    "tvTypes": [
+      "Movie",
+      "TvSeries",
+      "Anime",
+      "AnimeMovie"
+    ],
+    "repositoryUrl": "https://github.com/RVRBEAST76/allforu-allplay-test",
+    "url": "https://raw.githubusercontent.com/RVRBEAST76/allforu-allplay-test/main/builds/AllPlay-v1.cs3",
+    "description": "AllPlay Test - TMDB Movies/Series/Anime catalogue with full-screen language & quality settings and source-engine scaffold",
+    "iconUrl": "https://raw.githubusercontent.com/RVRBEAST76/allforu-allplay-test/main/assets/allplay.png",
+    "fileHash": "sha256-deaded6e5d8cf1bae3803146dcba949aa2f9af73988fcb27b3e142a7f28efa9f",
+    "fileSize": 57346
+  }
+]

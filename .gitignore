@@ -1,0 +1,8 @@
+.gradle/
+.kotlin/
+build/
+AllPlay/build/
+local.properties
+*.iml
+.idea/
+captures/
