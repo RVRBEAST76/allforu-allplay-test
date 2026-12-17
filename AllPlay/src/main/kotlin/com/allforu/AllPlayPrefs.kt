@@ -40,13 +40,6 @@ object AllPlayPrefs {
         else -> section
     }
 
-    fun tmdbKey(context: Context): String =
-        prefs(context).getString("tmdb_key", "").orEmpty().trim()
-
-    fun setTmdbKey(context: Context, key: String) {
-        prefs(context).edit().putString("tmdb_key", key.trim()).apply()
-    }
-
     fun languages(context: Context, section: String): LinkedHashSet<String> {
         val stored = prefs(context).getStringSet("langs_$section", null)
         val source = stored ?: defaultLanguages()

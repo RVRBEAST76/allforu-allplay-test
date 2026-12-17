@@ -85,18 +85,8 @@ class AllPlayProvider : MainAPI() {
     // --------------------------------------------------------------- home
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val context = appContext
-        val key = context?.let { AllPlayPrefs.tmdbKey(it) }.orEmpty()
-        if (key.isBlank()) {
-            return newHomePageResponse(
-                request,
-                listOf(setupCard("⚙️ AllPlay · Add TMDB API Key")),
-                false
-            )
-        }
-
         val items = try {
-            TmdbApi(key).home(request.data, page)
+            TmdbApi(AllPlaySecrets.tmdbApiKey).home(request.data, page)
         } catch (e: Exception) {
             return newHomePageResponse(
                 request,
@@ -121,12 +111,9 @@ class AllPlayProvider : MainAPI() {
     override suspend fun search(query: String): List<SearchResponse>? {
         val q = query.trim()
         if (q.isBlank()) return null
-        val context = appContext ?: return null
-        val key = AllPlayPrefs.tmdbKey(context)
-        if (key.isBlank()) return listOf(setupCard("⚙️ AllPlay · Add TMDB API Key"))
 
         val items = try {
-            TmdbApi(key).search(q)
+            TmdbApi(AllPlaySecrets.tmdbApiKey).search(q)
         } catch (e: Exception) {
             return listOf(errorCard("TMDB", e.message ?: "Search failed"))
         }
@@ -144,12 +131,9 @@ class AllPlayProvider : MainAPI() {
         }
 
         val ref = decodeItemRef(url) ?: return null
-        val context = appContext ?: return null
-        val key = AllPlayPrefs.tmdbKey(context)
-        if (key.isBlank()) return setupLoadResponse(url)
 
         val detail = try {
-            TmdbApi(key).detail(ref.mediaType, ref.id, ref.isAnime)
+            TmdbApi(AllPlaySecrets.tmdbApiKey).detail(ref.mediaType, ref.id, ref.isAnime)
         } catch (e: Exception) {
             return errorLoadResponse(e.message ?: "TMDB request failed", url)
         }
@@ -306,11 +290,6 @@ class AllPlayProvider : MainAPI() {
             this.posterUrl = ICON_URL
         }
 
-    private fun setupCard(title: String): SearchResponse =
-        newMovieSearchResponse(title, SETTINGS_REF, TvType.Movie, fix = false) {
-            this.posterUrl = ICON_URL
-        }
-
     private fun errorCard(title: String, message: String): SearchResponse =
         newMovieSearchResponse(
             "⚠️ $title: $message",
@@ -324,19 +303,13 @@ class AllPlayProvider : MainAPI() {
     private suspend fun settingsLoadResponse(url: String): LoadResponse =
         newMovieLoadResponse("AllPlay Settings", url, TvType.Movie, SETTINGS_REF) {
             this.posterUrl = ICON_URL
-            this.plot = "Movies, Series and Anime preferences. Add a TMDB API key, choose languages and quality, then save. Source adapters will be added in the next test build."
-        }
-
-    private suspend fun setupLoadResponse(url: String): LoadResponse =
-        newMovieLoadResponse("AllPlay Setup", url, TvType.Movie, SETTINGS_REF) {
-            this.posterUrl = ICON_URL
-            this.plot = "Tap the gear or open AllPlay Settings and paste a TMDB API key (v3 key or v4 Read Access Token). A free key unlocks the full movie/series/anime database."
+            this.plot = "Movies, Series and Anime preferences. Choose languages and quality, then save. Source adapters will be added in the next test build."
         }
 
     private suspend fun errorLoadResponse(message: String, url: String): LoadResponse =
-        newMovieLoadResponse("AllPlay · TMDB", url, TvType.Movie, SETTINGS_REF) {
+        newMovieLoadResponse("AllPlay · Metadata", url, TvType.Movie, SETTINGS_REF) {
             this.posterUrl = ICON_URL
-            this.plot = "TMDB request failed: $message. Open AllPlay Settings to check the API key."
+            this.plot = "Metadata request failed: $message. Check the internet connection and try again."
         }
 
     // --------------------------------------------------------------- search mapping

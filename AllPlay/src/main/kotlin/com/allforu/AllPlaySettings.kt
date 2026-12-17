@@ -7,22 +7,15 @@ import android.content.ContextWrapper
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.os.Handler
-import android.os.Looper
-import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowManager
-import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import java.net.HttpURLConnection
-import java.net.URL
-import java.net.URLEncoder
 
 /**
  * Full-screen AllPlay setup page.
@@ -64,7 +57,6 @@ object AllPlaySettings {
 
 private class AllPlaySettingsScreen(private val act: Activity) {
     private val d = act.resources.displayMetrics.density
-    private val main = Handler(Looper.getMainLooper())
 
     private val C_BG = Color.rgb(6, 10, 22)
     private val C_BG2 = Color.rgb(12, 20, 42)
@@ -79,16 +71,13 @@ private class AllPlaySettingsScreen(private val act: Activity) {
     private val C_RED = Color.rgb(255, 107, 122)
 
     private var dialog: Dialog? = null
-    private var closed = false
     private var selectedSection = AllPlayPrefs.SECTION_MOVIES
 
     private val selectedLangs = LinkedHashMap<String, LinkedHashSet<String>>()
     private val selectedQuality = LinkedHashMap<String, String>()
 
-    private var keyInput: EditText? = null
     private var prefsBox: LinearLayout? = null
     private var statusText: TextView? = null
-    private var testButton: TextView? = null
     private val tabViews = LinkedHashMap<String, TextView>()
 
     fun show() {
@@ -102,9 +91,6 @@ private class AllPlaySettingsScreen(private val act: Activity) {
             requestWindowFeature(Window.FEATURE_NO_TITLE)
             setContentView(root)
             setCanceledOnTouchOutside(false)
-            setOnDismissListener {
-                closed = true
-            }
         }
         dialog = dlg
         dlg.show()
@@ -139,8 +125,7 @@ private class AllPlaySettingsScreen(private val act: Activity) {
             orientation = LinearLayout.VERTICAL
             setPadding(0, dp(4), 0, dp(10))
         }
-        content.addView(apiCard(), lpMatchWrap().apply { topMargin = dp(8) })
-        content.addView(preferencesCard(), lpMatchWrap().apply { topMargin = dp(10) })
+        content.addView(preferencesCard(), lpMatchWrap().apply { topMargin = dp(8) })
         content.addView(sourceCard(), lpMatchWrap().apply { topMargin = dp(10) })
         content.addView(infoCard(), lpMatchWrap().apply { topMargin = dp(10) })
         scroll.addView(content)
@@ -227,45 +212,6 @@ private class AllPlaySettingsScreen(private val act: Activity) {
         }
     }
 
-    private fun apiCard(): View {
-        val card = card()
-        card.addView(label("TMDB METADATA", 11f, C_ACCENT, true))
-        card.addView(label("Paste a TMDB v3 API key or v4 Read Access Token. It unlocks the full Movies, Series and Anime database.", 11f, C_SUB).apply {
-            setPadding(0, dp(4), 0, dp(8))
-        })
-
-        val input = EditText(act).apply {
-            hint = "TMDB API key / Read Access Token"
-            setHintTextColor(Color.rgb(105, 120, 152))
-            setTextColor(C_TEXT)
-            textSize = 13f
-            isSingleLine = true
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-            background = rounded(C_BG, 12f, Color.rgb(41, 58, 95))
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            setText(AllPlayPrefs.tmdbKey(act))
-        }
-        keyInput = input
-        card.addView(input, lpMatchWrap())
-
-        val row = LinearLayout(act).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val test = button("TEST CONNECTION", C_ACCENT) { testConnection() }
-        testButton = test
-        row.addView(test, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)).apply {
-            topMargin = dp(8)
-            marginEnd = dp(8)
-        })
-        val hint = label("Free key: themoviedb.org → Settings → API", 9.5f, C_SUB).apply {
-            setPadding(dp(4), dp(8), 0, 0)
-        }
-        row.addView(hint, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        card.addView(row, lpMatchWrap())
-        return card
-    }
-
     private fun preferencesCard(): View {
         val card = card()
         card.addView(label("PREFERENCES · ${AllPlayPrefs.sectionLabel(selectedSection).uppercase()}", 11f, C_ACCENT, true))
@@ -331,7 +277,7 @@ private class AllPlaySettingsScreen(private val act: Activity) {
         card.addView(label("Adapters active: $count", 12f, if (count > 0) C_GREEN else C_GOLD, true).apply {
             setPadding(0, dp(5), 0, dp(2))
         })
-        card.addView(label("Test build: metadata + preferences only. Source adapters for Tamil, Spanish and other language sites will be registered here after the test repo is approved.", 10.5f, C_SUB).apply {
+        card.addView(label("Metadata is automatic. Source adapters for Tamil, Spanish and other language sites will be registered here after the test repo is approved.", 10.5f, C_SUB).apply {
             setPadding(0, dp(2), 0, 0)
         })
         return card
@@ -340,7 +286,7 @@ private class AllPlaySettingsScreen(private val act: Activity) {
     private fun infoCard(): View {
         val card = card()
         card.addView(label("ENGINE FLOW", 11f, C_ACCENT, true))
-        card.addView(label("1 · Pick a title from TMDB\n2 · Source adapters search their own site\n3 · Host resolver returns direct HLS / MP4\n4 · CloudStream player plays the selected language", 11f, C_SUB).apply {
+        card.addView(label("1 · Pick a title from the catalog\n2 · Source adapters search their own site\n3 · Host resolver returns direct HLS / MP4\n4 · CloudStream player plays the selected language", 11f, C_SUB).apply {
             setPadding(0, dp(6), 0, 0)
             setLineSpacing(dp(2).toFloat(), 1f)
         })
@@ -373,8 +319,6 @@ private class AllPlaySettingsScreen(private val act: Activity) {
     }
 
     private fun saveAll() {
-        val key = keyInput?.text?.toString().orEmpty().trim()
-        AllPlayPrefs.setTmdbKey(act, key)
         for (section in AllPlayPrefs.sections) {
             AllPlayPrefs.setLanguages(
                 act,
@@ -383,53 +327,8 @@ private class AllPlaySettingsScreen(private val act: Activity) {
             )
             AllPlayPrefs.setQuality(act, section, selectedQuality[section] ?: "Auto")
         }
-        setStatus(
-            if (key.isBlank()) "Saved · add a TMDB key to load the catalogue" else "Saved ✓ Reopen AllPlay Home to refresh",
-            if (key.isBlank()) C_GOLD else C_GREEN
-        )
+        setStatus("Saved ✓ Reopen AllPlay Home to refresh", C_GREEN)
         Toast.makeText(act, "AllPlay settings saved", Toast.LENGTH_SHORT).show()
-    }
-
-    private fun testConnection() {
-        val key = keyInput?.text?.toString().orEmpty().trim()
-        if (key.isBlank()) {
-            setStatus("Enter a TMDB API key first", C_RED)
-            return
-        }
-        testButton?.isEnabled = false
-        setStatus("Testing TMDB connection…", C_GOLD)
-        Thread {
-            val result = try {
-                val bearer = key.startsWith("eyJ")
-                val url = if (bearer) {
-                    "https://api.themoviedb.org/3/configuration"
-                } else {
-                    "https://api.themoviedb.org/3/configuration?api_key=" +
-                        URLEncoder.encode(key, "UTF-8")
-                }
-                val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 15000
-                    readTimeout = 15000
-                    setRequestProperty("Accept", "application/json")
-                    if (bearer) setRequestProperty("Authorization", "Bearer $key")
-                }
-                val code = conn.responseCode
-                conn.disconnect()
-                code
-            } catch (e: Exception) {
-                -1
-            }
-            main.post {
-                if (closed) return@post
-                testButton?.isEnabled = true
-                when {
-                    result in 200..299 -> setStatus("TMDB connection OK ✓", C_GREEN)
-                    result == 401 -> setStatus("TMDB rejected the key (401)", C_RED)
-                    else -> setStatus("TMDB connection failed (${if (result > 0) result else "network"})", C_RED)
-                }
-            }
-        }.start()
     }
 
     private fun setStatus(text: String, color: Int) {
@@ -491,15 +390,6 @@ private class AllPlaySettingsScreen(private val act: Activity) {
         }
         return grid
     }
-
-    private fun button(text: String, color: Int, onClick: () -> Unit): TextView =
-        label(text, 10.5f, color, true).apply {
-            gravity = Gravity.CENTER
-            setPadding(dp(12), 0, dp(12), 0)
-            background = rounded(C_CARD2, 11f, color)
-            isClickable = true
-            setOnClickListener { onClick() }
-        }
 
     private fun label(text: String, size: Float, color: Int, bold: Boolean = false): TextView =
         TextView(act).apply {
