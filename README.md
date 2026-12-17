@@ -7,7 +7,7 @@ and approval, the module moves into `allforu-source` and goes live there.
 ## Add this test repo in CloudStream
 
 ```text
-https://raw.githubusercontent.com/RVRBEAST76/allforu-allplay-test/main/plugins.json
+https://raw.githubusercontent.com/RVRBEAST76/allforu-allplay-test/main/repo.json
 ```
 
 The repo is public-but-unlisted so CloudStream can fetch the raw `.cs3`.
