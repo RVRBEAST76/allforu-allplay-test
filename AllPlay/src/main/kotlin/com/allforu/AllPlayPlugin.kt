@@ -20,7 +20,6 @@ class AllPlayPlugin : Plugin() {
             AllPlayEngine.register(LaMovieSourceAdapter(context))
             AllPlayEngine.register(WebDiscoverySource(context))
             AllPlayEngine.register(InstalledProvidersSource(context))
-            AllPlayEngine.register(VidSrcSource(context))
         } catch (_: Exception) {
         }
         registerMainAPI(AllPlayProvider())

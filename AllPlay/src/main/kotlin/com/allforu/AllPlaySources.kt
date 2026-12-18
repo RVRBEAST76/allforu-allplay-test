@@ -28,10 +28,7 @@ class MovieBoxSourceAdapter(private val context: Context? = null) : AllPlaySourc
 
     override suspend fun find(request: AllPlayRequest): List<AllPlayCandidate> {
         val provider = newProvider()
-        val queries = listOf(request.title, request.originalTitle)
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .distinct()
+        val queries = request.orderedTitles(4)
         val found = LinkedHashMap<String, SearchResponse>()
         for (q in queries) {
             try {
@@ -45,12 +42,13 @@ class MovieBoxSourceAdapter(private val context: Context? = null) : AllPlaySourc
         val isSeriesRequest = request.mediaType == "tv"
         val ranked = found.values.map { item ->
             val seriesItem = item.type == TvType.TvSeries || item.type == TvType.Anime
-            var score = titleScore(request.title, item.name)
-            if (request.originalTitle != request.title) {
-                score = maxOf(score, titleScore(request.originalTitle, item.name))
-            }
+            var score = bestTitleScore(request, item.name)
             if (seriesItem == isSeriesRequest) score += 12
             else score -= 18
+            request.year?.let { year ->
+                val foundYear = Regex("(19|20)\\d{2}").find(item.name)?.value?.toIntOrNull()
+                if (foundYear == year) score += 6 else if (foundYear != null) score -= 8
+            }
             item to score
         }.filter { it.second >= 45 }
             .sortedByDescending { it.second }
@@ -170,10 +168,14 @@ class LaMovieSourceAdapter(private val context: Context? = null) : AllPlaySource
 
     override suspend fun find(request: AllPlayRequest): List<AllPlayCandidate> {
         val provider = newProvider()
-        val queries = listOf(request.title, request.originalTitle)
-            .map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val queries = LinkedHashSet<String>()
+        request.orderedTitles(6).forEach { queries.add(it) }
+        queries.addAll(
+            request.orderedTitles(3).map { it.substringBefore(':').trim() }
+                .filter { it.isNotEmpty() }
+        )
         val found = LinkedHashMap<String, SearchResponse>()
-        for (q in queries) {
+        for (q in queries.take(8)) {
             try {
                 provider.search(q)?.forEach { item ->
                     if (item.name.isNotBlank() && item.url.isNotBlank()) found.putIfAbsent(item.url, item)
@@ -182,14 +184,15 @@ class LaMovieSourceAdapter(private val context: Context? = null) : AllPlaySource
         }
         if (found.isEmpty()) return emptyList()
 
-        val isSeriesRequest = request.mediaType == "tv" || request.isAnime
+        val isSeriesRequest = request.mediaType == "tv"
         val ranked = found.values.map { item ->
             val seriesItem = item.type == TvType.TvSeries || item.type == TvType.Anime
-            var score = titleScore(request.title, item.name)
-            if (request.originalTitle != request.title) {
-                score = maxOf(score, titleScore(request.originalTitle, item.name))
-            }
+            var score = bestTitleScore(request, item.name)
             if (seriesItem == isSeriesRequest) score += 12 else score -= 18
+            request.year?.let { year ->
+                val foundYear = Regex("(19|20)\\d{2}").find(item.name)?.value?.toIntOrNull()
+                if (foundYear == year) score += 6 else if (foundYear != null) score -= 8
+            }
             item to score
         }.filter { it.second >= 45 }
             .sortedByDescending { it.second }
@@ -199,20 +202,12 @@ class LaMovieSourceAdapter(private val context: Context? = null) : AllPlaySource
 
         val out = ArrayList<AllPlayCandidate>()
         for (item in ranked) {
-            val loaded = try { provider.load(item.url) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
-            val data = when {
-                request.mediaType != "tv" && !request.isAnime ->
-                    (loaded as? MovieLoadResponse)?.dataUrl
-                else -> {
-                    val season = request.season ?: 1
-                    val episode = request.episode ?: 1
-                    val eps = (loaded as? TvSeriesLoadResponse)?.episodes.orEmpty()
-                    val exact = eps.firstOrNull { e ->
-                        (e.season ?: 1) == season && (e.episode ?: 0) == episode
-                    }
-                    val picked = exact ?: eps.firstOrNull { e -> (e.episode ?: 0) == episode } ?: eps.firstOrNull()
-                    picked?.data
-                }
+            val data = try {
+                provider.dataFor(item.url, request)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
             }
             if (data.isNullOrBlank()) continue
             out.add(
@@ -277,7 +272,10 @@ class LaMovieSourceAdapter(private val context: Context? = null) : AllPlaySource
 }
 
 internal fun normalizeTitle(value: String): String =
-    value.lowercase()
+    java.text.Normalizer.normalize(value, java.text.Normalizer.Form.NFD)
+        .replace(Regex("\\p{M}+"), "")
+        .lowercase()
+        .replace("&", " and ")
         .replace(Regex("\\[[^\\]]*]"), " ")
         .replace(Regex("\\([^)]*\\)"), " ")
         .replace(Regex("[^\\p{L}\\p{N}\\s]"), " ")
@@ -296,4 +294,49 @@ internal fun titleScore(target: String, candidate: String): Int {
     val inter = tt.count { it in cc }
     val union = tt.size + cc.size - inter
     return 35 + (inter * 50 / union.coerceAtLeast(1))
+}
+
+/**
+ * Query titles in priority order: selected-language translation first, then
+ * the English title, original title, other translations and alternative titles.
+ */
+internal fun AllPlayRequest.orderedTitles(limit: Int = 8): List<String> {
+    val out = LinkedHashSet<String>()
+    val codes = languages.mapNotNull { lang ->
+        AllPlayLanguages.codeOf(lang)?.trim()?.lowercase()
+            ?.substringBefore('-')?.substringBefore('_')?.takeIf { it.isNotBlank() }
+    }.distinct()
+    for (code in codes) {
+        translations[code]?.trim()?.takeIf { it.isNotEmpty() }?.let { out.add(it) }
+    }
+    title.trim().takeIf { it.isNotEmpty() }?.let { out.add(it) }
+    originalTitle.trim().takeIf { it.isNotEmpty() }?.let { out.add(it) }
+    translations.values.forEach { value ->
+        value.trim().takeIf { it.isNotEmpty() }?.let { out.add(it) }
+    }
+    aliases.forEach { value ->
+        value.trim().takeIf { it.isNotEmpty() }?.let { out.add(it) }
+    }
+    return out.take(limit)
+}
+
+internal fun bestTitleScore(request: AllPlayRequest, candidateName: String): Int {
+    var best = titleScore(request.title, candidateName)
+    if (request.originalTitle.isNotBlank()) {
+        best = maxOf(best, titleScore(request.originalTitle, candidateName))
+    }
+    for (alias in request.aliases) {
+        if (alias.isBlank()) continue
+        best = maxOf(best, titleScore(alias, candidateName))
+        if (best >= 100) break
+    }
+    if (best < 100) {
+        val selected = request.languages.mapNotNull { AllPlayLanguages.codeOf(it) }.distinct()
+        for (code in selected) {
+            val localized = request.translations[code] ?: continue
+            best = maxOf(best, titleScore(localized, candidateName))
+            if (best >= 100) break
+        }
+    }
+    return best
 }

@@ -29,14 +29,11 @@ import com.lagradost.cloudstream3.utils.getQualityFromName
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * AllPlay test provider.
- *
- * v1 focuses on the premium setup page and TMDB metadata.  Movies, Series and
- * Anime each have their own language/quality preferences.  Playback goes
- * through the source adapter registry; no adapter is bundled in this test
- * build yet, so links are returned only after a source adapter is registered.
+ * Every link comes from the source adapter registry: MovieBox, LaMovie,
+ * Web Scan and any installed AllForU video provider.
  */
 class AllPlayProvider : MainAPI() {
     companion object {
@@ -99,7 +96,7 @@ class AllPlayProvider : MainAPI() {
         if (q.isBlank()) return null
 
         val items = try {
-            TmdbApi(AllPlaySecrets.tmdbApiKey).search(q)
+            TmdbApi().search(q)
         } catch (e: Exception) {
             return listOf(errorCard("TMDB", e.message ?: "Search failed"))
         }
@@ -118,7 +115,7 @@ class AllPlayProvider : MainAPI() {
 
         val ref = decodeItemRef(url) ?: return null
 
-        val api = TmdbApi(AllPlaySecrets.tmdbApiKey)
+        val api = TmdbApi()
         val meta = try {
             api.meta(ref.mediaType, ref.id, ref.isAnime)
         } catch (e: Exception) {
@@ -218,17 +215,33 @@ class AllPlayProvider : MainAPI() {
             ref.isAnime -> AllPlayPrefs.SECTION_ANIME
             else -> AllPlayPrefs.SECTION_SERIES
         }
+        val meta = try {
+            withTimeoutOrNull(12_000L) {
+                TmdbApi().meta(ref.mediaType, ref.id, ref.isAnime)
+            }
+        } catch (_: Exception) {
+            null
+        }
+        val full = meta?.item
+        val aliasSet = LinkedHashSet<String>()
+        full?.aliases?.forEach { aliasSet.add(it) }
+        full?.translations?.values?.forEach { aliasSet.add(it) }
+        aliasSet.remove(full?.title)
+        aliasSet.remove(full?.originalTitle)
         val request = AllPlayRequest(
             tmdbId = ref.id,
             mediaType = ref.mediaType,
-            title = ref.title,
-            originalTitle = ref.title,
-            year = ref.year,
+            title = full?.title ?: ref.title,
+            originalTitle = full?.originalTitle ?: ref.title,
+            year = full?.year ?: ref.year,
             season = if (ref.mediaType == "tv") ref.season else null,
             episode = if (ref.mediaType == "tv") ref.episode else null,
             languages = AllPlayPrefs.languages(context, section),
             quality = AllPlayPrefs.quality(context, section),
-            isAnime = ref.isAnime
+            isAnime = ref.isAnime,
+            aliases = aliasSet.take(20).toList(),
+            translations = full?.translations.orEmpty(),
+            imdbId = full?.imdbId.orEmpty()
         )
         val links = AllPlayEngine.resolve(request)
         var any = false

@@ -95,7 +95,7 @@ private class AllPlaySettingsScreen(private val act: Activity) {
     private var languageDialog: AlertDialog? = null
     private var bodyHost: FrameLayout? = null
 
-    private val api = TmdbApi(AllPlaySecrets.tmdbApiKey)
+    private val api = TmdbApi()
     private val io = Executors.newFixedThreadPool(4)
     private val posterExecutor = Executors.newFixedThreadPool(4)
     private val ui = Handler(Looper.getMainLooper())
@@ -188,9 +188,9 @@ private class AllPlaySettingsScreen(private val act: Activity) {
         }
         val installed = try { InstalledProvidersSource.installedCount() } catch (_: Throwable) { 0 }
         val sourcesLine = if (installed > 0) {
-            "Sources: MovieBox · LaMovie · Web Scan · VidSrc · $installed AllForU providers"
+            "Sources: MovieBox · LaMovie · Web Scan · $installed AllForU providers"
         } else {
-            "Sources: MovieBox · LaMovie · Web Scan · VidSrc · AllForU providers: none loaded"
+            "Sources: MovieBox · LaMovie · Web Scan · AllForU providers: none loaded"
         }
         footer.addView(
             label(sourcesLine, 9f, C_SUB).apply {
@@ -587,10 +587,12 @@ private class AllPlaySettingsScreen(private val act: Activity) {
         renderEpisodeChips()
         renderLanguageChips()
         renderQualityChips()
-        setLinksStatus(searchingStatus(), C_GOLD)
+        setLinksStatus("Loading title details & scanning sources…", C_GOLD)
         linksList?.removeAllViews()
 
-        findLinks()
+        // Metadata brings localized aliases / IMDb id used by every source.
+        // loadDetailMeta() triggers findLinks() once it arrives (or immediately
+        // with the original metadata if the extra request fails).
         loadDetailMeta(item)
     }
 
@@ -759,13 +761,13 @@ private class AllPlaySettingsScreen(private val act: Activity) {
                     currentSeasonNumbers = seasonNumbers
                     selectedSeason = firstSeason
                     currentEpisodes = episodes
-                    val firstEpisode = episodes.firstOrNull()?.episode ?: 1
-                    val changed = selectedEpisode != firstEpisode || selectedSeason != firstSeason
-                    selectedEpisode = firstEpisode
+                    selectedEpisode = episodes.firstOrNull()?.episode ?: 1
                     renderSeasonChips()
                     renderEpisodeChips()
-                    if (changed) findLinks()
                 }
+                // Run the source scan only after enriched TMDB aliases and
+                // episodes are available, so every provider receives them.
+                findLinks()
             }
         }
     }
@@ -1066,6 +1068,19 @@ private class AllPlaySettingsScreen(private val act: Activity) {
         val season = selectedSeason
         val episode = selectedEpisode
         setLinksStatus(searchingStatus(), C_GOLD)
+        val preferredCode = AllPlayLanguages.codeOf(lang)?.substringBefore('-')?.lowercase()
+        val aliasSet = LinkedHashSet<String>()
+        preferredCode?.let { code ->
+            item.translations[code]?.trim()?.takeIf { it.isNotEmpty() }?.let { aliasSet.add(it) }
+        }
+        item.aliases.forEach { value ->
+            value.trim().takeIf { it.isNotEmpty() }?.let { aliasSet.add(it) }
+        }
+        item.translations.values.forEach { value ->
+            value.trim().takeIf { it.isNotEmpty() }?.let { aliasSet.add(it) }
+        }
+        aliasSet.remove(item.title)
+        aliasSet.remove(item.originalTitle)
         val request = AllPlayRequest(
             tmdbId = item.id,
             mediaType = item.mediaType,
@@ -1076,7 +1091,10 @@ private class AllPlaySettingsScreen(private val act: Activity) {
             episode = if (item.mediaType == "tv") episode else null,
             languages = linkedSetOf(lang),
             quality = quality,
-            isAnime = item.isAnime
+            isAnime = item.isAnime,
+            aliases = aliasSet.take(20).toList(),
+            translations = item.translations,
+            imdbId = item.imdbId
         )
         io.execute {
             val links = try {
@@ -1095,7 +1113,7 @@ private class AllPlaySettingsScreen(private val act: Activity) {
     private fun searchingStatus(): String {
         val installed = try { InstalledProvidersSource.installedCount() } catch (_: Throwable) { 0 }
         val extra = if (installed > 0) " + $installed AllForU providers" else ""
-        return "Scanning MovieBox · LaMovie · Web Scan · VidSrc$extra · $selectedLanguage…"
+        return "Scanning MovieBox · LaMovie · Web Scan$extra · $selectedLanguage…"
     }
 
     private fun setLinksStatus(text: String, color: Int) {
@@ -1111,7 +1129,7 @@ private class AllPlaySettingsScreen(private val act: Activity) {
             val installed = try { InstalledProvidersSource.installedCount() } catch (_: Throwable) { 0 }
             setLinksStatus("NO DIRECT LINKS · $selectedLanguage", C_GOLD)
             val message = buildString {
-                append("No playable link returned for this title. Scanned MovieBox, LaMovie, Web Scan and VidSrc")
+                append("No playable link returned for this title. Scanned MovieBox, LaMovie and Web Scan")
                 if (installed > 0) {
                     append(" plus $installed installed AllForU providers")
                 } else {

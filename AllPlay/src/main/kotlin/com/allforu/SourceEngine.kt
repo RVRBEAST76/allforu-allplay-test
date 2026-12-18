@@ -1,5 +1,6 @@
 package com.allforu
 
+import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -28,7 +29,12 @@ data class AllPlayRequest(
     val episode: Int?,
     val languages: Set<String>,
     val quality: String,
-    val isAnime: Boolean
+    val isAnime: Boolean,
+    /** Alternative / localized titles from TMDB details. */
+    val aliases: List<String> = emptyList(),
+    /** ISO-639-1 code -> localized title from TMDB translations. */
+    val translations: Map<String, String> = emptyMap(),
+    val imdbId: String = ""
 )
 
 data class AllPlayCandidate(
@@ -103,21 +109,32 @@ object AllPlayEngine {
         val discovered: List<Pair<AllPlaySource, AllPlayCandidate>> = coroutineScope {
             sources().map { source ->
                 async {
+                    val started = System.currentTimeMillis()
                     try {
                         val candidates = withTimeoutOrNull(source.timeoutMs) {
                             source.find(request)
                         } ?: emptyList()
+                        Log.d(
+                            LOG_TAG,
+                            "${source.name} found ${candidates.size} candidate(s) in " +
+                                "${System.currentTimeMillis() - started}ms"
+                        )
                         candidates.map { source to it }
                     } catch (e: CancellationException) {
                         if (!currentCoroutineContext().isActive) throw e
+                        Log.w(LOG_TAG, "${source.name} discovery failed: ${e.javaClass.simpleName}")
                         emptyList()
-                    } catch (_: Throwable) {
+                    } catch (e: Throwable) {
+                        Log.w(LOG_TAG, "${source.name} discovery error: ${e.message ?: e.javaClass.simpleName}")
                         emptyList()
                     }
                 }
             }.awaitAll().flatten()
         }
-        if (discovered.isEmpty()) return emptyList()
+        if (discovered.isEmpty()) {
+            Log.d(LOG_TAG, "No candidates discovered for '${request.title}'")
+            return emptyList()
+        }
 
         val gate = Semaphore(MAX_PARALLEL_CANDIDATES)
         val all = coroutineScope {
@@ -131,24 +148,35 @@ object AllPlayEngine {
                         } catch (e: CancellationException) {
                             if (!currentCoroutineContext().isActive) throw e
                             emptyList()
-                        } catch (_: Throwable) {
+                        } catch (e: Throwable) {
+                            Log.w(
+                                LOG_TAG,
+                                "${source.name} resolve failed for '${candidate.title}': " +
+                                    (e.message ?: e.javaClass.simpleName)
+                            )
                             emptyList()
                         }
                     }
                 }
             }.awaitAll().flatten()
         }
-
-        return all
+        val ordered = all
             .filter { it.url.isNotBlank() }
             .distinctBy { it.url }
             .sortedWith(
                 compareByDescending<AllPlayLink> { linkScore(it, request.languages.toList(), request.quality) }
                     .thenBy { it.sourceName.lowercase() }
             )
+        Log.d(
+            LOG_TAG,
+            "Resolved ${ordered.size} link(s) from ${discovered.size} candidate(s) " +
+                "sources=${ordered.map { it.sourceName }.distinct().joinToString(",")}"
+        )
+        return ordered
     }
 
     private const val MAX_PARALLEL_CANDIDATES = 16
+    private const val LOG_TAG = "AllPlay/Engine"
 
     private fun linkScore(
         link: AllPlayLink,

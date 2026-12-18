@@ -1,14 +1,20 @@
 package com.allforu
 
+import android.util.Base64
 import android.util.Log
+import com.fasterxml.jackson.databind.JsonNode
+import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.loadExtractor
 import kotlinx.coroutines.isActive
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.URI
 import java.net.URLDecoder
+import java.net.URLEncoder
 
 /**
  * Host resolution layer for AllPlay.
@@ -22,6 +28,7 @@ import java.net.URLDecoder
  * extractor is out of date.  Direct .mp4/.m3u8/.mpd URLs bypass extractors.
  */
 object AllPlayHostResolver {
+    private val mapper = jacksonObjectMapper()
     private val MEDIA_REGEX = Regex(
         """\.(?:m3u8|mp4|mpd|mkv|webm)(?:$|[?#])""",
         RegexOption.IGNORE_CASE
@@ -38,10 +45,9 @@ object AllPlayHostResolver {
         "embedrise", "embedsito", "embedsito.com", "streamlare",
         "vidhide", "vidhidepro", "doodstream.com", "dood.wf",
         "player4u", "upns", "upstream", "nmoe", "moonplayer",
-        "swishsrv", "hlswish", "goodstream", "vimeos", "vidsrc",
-        "2embed", "multiembed", "superembed", "embed.su", "vidsrc.to",
-        "vidsrc.me", "vidsrc.xyz", "vidsrc.cc", "moviesapi", "warez",
-        "fembed", "fembed.com", "fembed.net", "vidsrc.in", "vidsrc.dev",
+        "swishsrv", "hlswish", "goodstream", "vimeos",
+        "2embed", "multiembed", "superembed", "embed.su", "moviesapi", "warez",
+        "fembed", "fembed.com", "fembed.net",
         "lulustream", "luluvdo", "hgcloud", "hglink", "streamembed", "streamhls",
         "streamsb", "streamsilk", "streamm4u", "maxstream", "rabbitstream",
         "rapidvid", "myvidplay", "ok.ru", "okru", "dailymotion", "dai.ly",
@@ -124,6 +130,40 @@ object AllPlayHostResolver {
         }
         if (isTracker(clean)) return emptyList()
 
+        val host0 = hostOf(clean)
+        val own = when {
+            host0.contains("ok.ru") || host0.contains("okru") -> try {
+                resolveOkRu(clean, referer)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                emptyList()
+            }
+            host0.contains("dailymotion") || host0.contains("dai.ly") -> try {
+                resolveDailymotion(clean, referer)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                emptyList()
+            }
+            host0.contains("voe") -> try {
+                resolveVoe(clean, referer)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                emptyList()
+            }
+            host0.contains("vimeos") -> try {
+                resolveVimeos(clean, referer)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                emptyList()
+            }
+            else -> emptyList()
+        }
+        if (own.isNotEmpty()) return own.distinctBy { it.url }
+
         val out = ArrayList<AllPlayLink>()
         val subtitles = ArrayList<AllPlaySubtitle>()
         val got = try {
@@ -189,6 +229,250 @@ object AllPlayHostResolver {
             }
         }
         return out.distinctBy { it.url }
+    }
+
+    private suspend fun resolveOkRu(url: String, referer: String): List<AllPlayLink> {
+        val videoId = Regex("""ok\.ru/video(?:embed)?/(\d+)""", RegexOption.IGNORE_CASE)
+            .find(url)?.groupValues?.getOrNull(1)
+        val pageUrl = if (videoId != null) "https://ok.ru/videoembed/$videoId" else url
+        val response = app.get(pageUrl, headers = browserHeaders(referer), timeout = 12L)
+        val decoded = response.text
+            .replace("\\u0026", "&")
+            .replace("\\u003d", "=")
+            .replace("\\u002F", "/")
+            .replace("\\/", "/")
+            .replace("&quot;", "\"")
+            .replace("&amp;", "&")
+        val manifest = Regex("\"hlsManifestUrl\"\\s*:\\s*\"(https:[^\"]+)\"")
+            .find(decoded)?.groupValues?.getOrNull(1)
+            ?: Regex("https?://[^\"'\\s<>]+?\\.m3u8[^\"'\\s<>]*")
+                .find(decoded)?.value
+        if (manifest.isNullOrBlank()) return emptyList()
+        val clean = manifest.replace("\\u0026", "&").replace("&amp;", "&").trim()
+        val quality = qualityFromUrl(clean)
+        return listOf(
+            AllPlayLink(
+                sourceName = "Web · OK.ru",
+                label = "OK.ru · HLS",
+                url = clean,
+                language = "",
+                quality = quality,
+                headers = browserHeaders(pageUrl),
+                referer = pageUrl,
+                format = mediaFormat(clean)
+            )
+        )
+    }
+
+    private suspend fun resolveDailymotion(url: String, referer: String): List<AllPlayLink> {
+        val id = Regex("""(?:dailymotion\.com/(?:video|embed/video)/|dai\.ly/)([A-Za-z0-9]+)""",
+            RegexOption.IGNORE_CASE).find(url)?.groupValues?.getOrNull(1) ?: return emptyList()
+        val response = app.get(
+            "https://www.dailymotion.com/player/metadata/video/$id",
+            headers = browserHeaders("https://www.dailymotion.com/"),
+            timeout = 12L
+        )
+        val root = try { mapper.readTree(response.text) } catch (_: Exception) { return emptyList() }
+        val qualities = root.path("qualities")
+        val found = LinkedHashMap<String, String>()
+        for (name in listOf("1080", "720", "480", "380", "240", "auto")) {
+            val arr = qualities.path(name)
+            if (!arr.isArray) continue
+            for (node in arr) {
+                val media = node.path("url").asText("").trim()
+                if (media.startsWith("http://", true) || media.startsWith("https://", true)) {
+                    found.putIfAbsent(media, name)
+                }
+            }
+        }
+        return found.entries.map { (media, name) ->
+            val quality = if (name == "auto") qualityFromUrl(media) else "${name}p"
+            AllPlayLink(
+                sourceName = "Web · Dailymotion",
+                label = "Dailymotion · $quality",
+                url = media,
+                language = "",
+                quality = quality,
+                headers = browserHeaders("https://www.dailymotion.com/"),
+                referer = "https://www.dailymotion.com/",
+                format = mediaFormat(media)
+            )
+        }
+    }
+
+    private fun b64d(value: String): ByteArray? = try {
+        val padded = if (value.length % 4 != 0) value + "=".repeat(4 - value.length % 4) else value
+        Base64.decode(padded, Base64.DEFAULT)
+    } catch (_: Exception) { null }
+
+    private fun voeJson(html: String): JsonNode? {
+        val raw = Regex("""(?s)<script[^>]*type="application/json"[^>]*>(.*?)</script>""")
+            .find(html)?.groupValues?.getOrNull(1)?.trim() ?: return null
+        val enc = raw.substringAfter("[\"", "").substringBeforeLast("\"]", "")
+        if (enc.isEmpty()) return null
+        return try {
+            var v = enc.map { c ->
+                when (c) {
+                    in 'A'..'Z' -> ((c - 'A' + 13) % 26 + 'A'.code).toChar()
+                    in 'a'..'z' -> ((c - 'a' + 13) % 26 + 'a'.code).toChar()
+                    else -> c
+                }
+            }.joinToString("")
+            for (p in listOf("@$", "^^", "~@", "%?", "*~", "!!", "#&")) v = v.replace(p, "_")
+            v = v.replace("_", "")
+            val b1 = b64d(v) ?: return null
+            val b2 = b1.map { (it - 3).toByte() }.reversed().toByteArray()
+            val b3 = b64d(String(b2, Charsets.ISO_8859_1)) ?: return null
+            mapper.readTree(String(b3, Charsets.UTF_8))
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private suspend fun resolveVimeos(url: String, referer: String): List<AllPlayLink> {
+        var page = url
+        var html = app.get(page, headers = browserHeaders(referer), timeout = 12L).text
+        if (!html.contains("XVSPlaybackGuard.create")) {
+            val fields = LinkedHashMap<String, String>()
+            Regex("""<input\b[^>]*>""", RegexOption.IGNORE_CASE).findAll(html).forEach { match ->
+                val tag = match.value
+                val name = Regex("""\bname\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                    .find(tag)?.groupValues?.getOrNull(1)
+                if (!name.isNullOrBlank()) {
+                    val value = Regex("""\bvalue\s*=\s*["']([^"']*)["']""", RegexOption.IGNORE_CASE)
+                        .find(tag)?.groupValues?.getOrNull(1).orEmpty()
+                    fields[name] = value
+                }
+            }
+            if (fields["op"] == "embed" || fields.containsKey("pg_challenge")) {
+                val action = Regex("""<form[^>]+\baction\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                    .find(html)?.groupValues?.getOrNull(1)
+                val postUrl = normalizeUrl(action.orEmpty(), page) ?: page
+                val formBody = fields.entries.joinToString("&") { (key, value) ->
+                    URLEncoder.encode(key, "UTF-8") + "=" + URLEncoder.encode(value, "UTF-8")
+                }
+                val origin = originOf(page)
+                val headers = browserHeaders(page).toMutableMap()
+                headers["Referer"] = page
+                headers["Origin"] = origin
+                headers["Content-Type"] = "application/x-www-form-urlencoded; charset=UTF-8"
+                val response = app.post(
+                    postUrl,
+                    headers = headers,
+                    requestBody = formBody.toRequestBody(
+                        "application/x-www-form-urlencoded; charset=UTF-8".toMediaType()
+                    ),
+                    timeout = 20L
+                )
+                if (response.code !in 200..299) return emptyList()
+                html = response.text
+                page = response.url.ifBlank { postUrl }
+            }
+        }
+        val index = html.indexOf("XVSPlaybackGuard.create")
+        if (index < 0) return emptyList()
+        val chunk = html.substring(index, minOf(html.length, index + 8_000))
+        val rawMedia = Regex(""""url"\s*:\s*"([^"]+)"""")
+            .find(chunk)?.groupValues?.getOrNull(1) ?: return emptyList()
+        val credential = Regex(""""credential"\s*:\s*"([0-9a-fA-F]{64})"""")
+            .find(chunk)?.groupValues?.getOrNull(1).orEmpty()
+        val media = rawMedia
+            .replace("\\/", "/")
+            .replace("\\u0026", "&")
+            .replace("\\u003d", "=")
+            .replace("&amp;", "&")
+        if (!media.startsWith("http", true)) return emptyList()
+        val origin = originOf(page)
+        val headers = browserHeaders(page).toMutableMap()
+        headers["Referer"] = page
+        headers["Origin"] = origin
+        if (credential.isNotBlank()) headers["X-XVS-Playback"] = credential
+        return listOf(
+            AllPlayLink(
+                sourceName = "Web · Vimeos",
+                label = "Vimeos · HLS",
+                url = media,
+                language = "",
+                quality = qualityFromUrl(media),
+                headers = headers,
+                referer = page,
+                format = mediaFormat(media)
+            )
+        )
+    }
+
+    private fun originOf(url: String): String = try {
+        val uri = URI(url)
+        val scheme = uri.scheme ?: "https"
+        "${scheme}://${uri.host.orEmpty()}"
+    } catch (_: Exception) {
+        "https://vimeos.net"
+    }
+
+    private suspend fun resolveVoe(url: String, referer: String): List<AllPlayLink> {
+        var page = url
+        var html = app.get(page, headers = browserHeaders(referer), timeout = 12L).text
+        val redirect = Regex("""window\.location\.href\s*=\s*['"]([^'"]+)['"]""").find(html)
+            ?.groupValues?.getOrNull(1)
+            ?: Regex("""window\.location\.replace\(\s*['"]([^'"]+)['"]\s*\)""").find(html)
+                ?.groupValues?.getOrNull(1)
+        redirect?.let { target ->
+            val next = normalizeUrl(target, page)
+            if (!next.isNullOrBlank() && next != page) {
+                page = next
+                html = app.get(page, headers = browserHeaders(url), timeout = 12L).text
+            }
+        }
+        val out = ArrayList<AllPlayLink>()
+        val json = voeJson(html)
+        if (json != null) {
+            val source = json.path("source").asText("")
+            if (source.startsWith("http")) {
+                out.add(
+                    AllPlayLink(
+                        sourceName = "Web · Voe",
+                        label = "Voe · HLS",
+                        url = source,
+                        quality = qualityFromUrl(source),
+                        headers = browserHeaders(page),
+                        referer = page,
+                        format = mediaFormat(source)
+                    )
+                )
+            }
+            val direct = json.path("direct_access_url").asText("")
+            if (direct.startsWith("http")) {
+                out.add(
+                    AllPlayLink(
+                        sourceName = "Web · Voe",
+                        label = "Voe · MP4",
+                        url = direct,
+                        quality = qualityFromUrl(direct),
+                        headers = browserHeaders(page),
+                        referer = page,
+                        format = mediaFormat(direct)
+                    )
+                )
+            }
+        }
+        if (out.isEmpty()) {
+            val media = Regex("""https?://[^"'\s\\<>]+\.(?:m3u8|mp4)[^"'\s\\<>]*""")
+                .find(html)?.value
+            if (!media.isNullOrBlank()) {
+                out.add(
+                    AllPlayLink(
+                        sourceName = "Web · Voe",
+                        label = "Voe · HLS",
+                        url = media,
+                        quality = qualityFromUrl(media),
+                        headers = browserHeaders(page),
+                        referer = page,
+                        format = mediaFormat(media)
+                    )
+                )
+            }
+        }
+        return out
     }
 
     private suspend fun resolveDood(url: String, referer: String): List<AllPlayLink> {

@@ -237,6 +237,65 @@ class LaMovieProvider : MainAPI() {
 
     private val posterCache = mutableMapOf<String, String>()
 
+    /**
+     * Resolve only the requested movie / season-episode to LaMovie's player
+     * id ("P{id}" or "E{id}").  Unlike [load] this never downloads every
+     * season/episode, so long anime/series finish inside AllPlay's budget.
+     */
+    @Suppress("UNCHECKED_CAST")
+    suspend fun dataFor(pageUrl: String, request: AllPlayRequest): String? {
+        val clean = pageUrl.substringBefore("#")
+        val type = apiType(clean)
+        val wantsSeries = request.mediaType == "tv"
+        if (!wantsSeries) {
+            if (type != "movies") return null
+            return "P${detailId(type, clean) ?: return null}"
+        }
+        if (type == "movies") return null
+        val id = detailId(type, clean) ?: return null
+        val season = request.season ?: 1
+        val episode = request.episode ?: 1
+        var pg = 1
+        var first: String? = null
+        while (pg <= 12) {
+            val txt = try {
+                apiGet("/single/episodes/list?_id=$id&season=$season&page=$pg&postsPerPage=50")
+            } catch (_: Exception) {
+                break
+            }
+            val root: Map<String, Any> = try { mapper.readValue(txt) } catch (_: Exception) { break }
+            val ed = root["data"] as? Map<*, *> ?: break
+            val posts = ed["posts"] as? List<*> ?: break
+            if (posts.isEmpty()) break
+            for (e in posts) {
+                val em = e as? Map<*, *> ?: continue
+                val eid = (em["_id"] as? Number)?.toInt() ?: continue
+                if (first == null) first = "E$eid"
+                val en = (em["episode_number"] as? Number)?.toInt()
+                if (en == episode) return "E$eid"
+            }
+            val pag = ed["pagination"] as? Map<*, *>
+            val last = (pag?.get("last_page") as? Number)?.toInt() ?: pg
+            if (pg >= last) break
+            pg++
+        }
+        if (episode == 1) first?.let { return it }
+        return null
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private suspend fun detailId(type: String, pageUrl: String): Int? {
+        return try {
+            val slug = slugOf(pageUrl)
+            val txt = apiGet("/single/$type?slug=$slug&postType=$type")
+            val root: Map<String, Any> = mapper.readValue(txt)
+            val t = root["data"] as? Map<*, *> ?: return null
+            (t["_id"] as? Number)?.toInt()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     // ── Dean Edwards unpacker (Filemoon-clone embeds) ──
     private fun unpack(packed: String): String? {
         return try {
@@ -361,6 +420,31 @@ class LaMovieProvider : MainAPI() {
     ): Boolean {
         val isVoe = u.contains("voe.")
         val isVimeos = u.contains("vimeos")
+        // Vimeos serves a POST challenge page before exposing its HLS grant.
+        // AllPlayHostResolver solves that challenge and returns the required
+        // X-XVS-Playback header for the player.
+        if (isVimeos) {
+            val direct = try {
+                AllPlayHostResolver.resolve(u, "$mainUrl/")
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                emptyList()
+            }
+            if (direct.isNotEmpty()) {
+                for (link in direct) {
+                    val type = if (link.format.equals("hls", true) || link.url.contains(".m3u8", true)) {
+                        ExtractorLinkType.M3U8
+                    } else {
+                        ExtractorLinkType.VIDEO
+                    }
+                    callback(newExtractorLink(name, "$name ${link.quality}".trim(), link.url, type) {
+                        this.referer = link.referer
+                        this.headers = link.headers
+                    })
+                }
+                return true
+            }
+        }
         // 1) hosts our unpacker fully understands (vimeos-family, voe)
         if ((isVimeos || isVoe) && ownUnpack(u, callback)) return true
         // 2) packaged CS extractors (goodstream, hlswish, doodstream, ...);
@@ -399,13 +483,19 @@ class LaMovieProvider : MainAPI() {
                 page, headers = mapOf("User-Agent" to UA, "Referer" to "$mainUrl/")
             ).text
             // voe rotates domains via a JS redirect stub
-            Regex("""window\.location\.href\s*=\s*'([^']+)';""").find(html)
-                ?.groupValues?.get(1)?.let { redir ->
-                    page = redir
+            val redirect = Regex("""window\.location\.href\s*=\s*['"]([^'"]+)['"]""").find(html)
+                ?.groupValues?.getOrNull(1)
+                ?: Regex("""window\.location\.replace\(\s*['"]([^'"]+)['"]\s*\)""").find(html)
+                    ?.groupValues?.getOrNull(1)
+            redirect?.let { redir ->
+                val next = AllPlayHostResolver.normalizeUrl(redir, page)
+                if (!next.isNullOrBlank() && next != page) {
+                    page = next
                     html = app.get(
                         page, headers = mapOf("User-Agent" to UA, "Referer" to url)
                     ).text
                 }
+            }
             var handled = false
             voeJson(html)?.let { m ->
                 (m["source"] as? String)?.takeIf { it.startsWith("http") }?.let { file ->

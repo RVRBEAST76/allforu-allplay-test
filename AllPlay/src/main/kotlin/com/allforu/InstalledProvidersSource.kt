@@ -50,27 +50,30 @@ class InstalledProvidersSource(private val context: Context? = null) : AllPlaySo
 
     override suspend fun find(request: AllPlayRequest): List<AllPlayCandidate> {
         val providers = availableProviders()
-        if (providers.isEmpty()) return emptyList()
+        if (providers.isEmpty()) {
+            Log.d(TAG, "No eligible AllForU providers loaded (apis=${apiRegistryCount()})")
+            return emptyList()
+        }
 
-        val queries = listOf(request.title, request.originalTitle)
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .distinct()
+        val queries = request.orderedTitles(5)
         if (queries.isEmpty()) return emptyList()
 
+        val started = System.currentTimeMillis()
         val gate = Semaphore(MAX_SEARCH_PARALLEL)
+        var providerErrors = 0
         val found = coroutineScope {
             providers.map { provider ->
                 async {
                     gate.withPermit {
                         val results = try {
-                            withTimeoutOrNull(PROVIDER_SEARCH_TIMEOUT_MS) {
-                                searchProvider(provider, queries)
-                            } ?: emptyList()
+                            searchProvider(provider, queries)
                         } catch (e: CancellationException) {
                             if (!currentCoroutineContext().isActive) throw e
+                            providerErrors++
                             emptyList()
-                        } catch (_: Throwable) {
+                        } catch (e: Throwable) {
+                            providerErrors++
+                            Log.d(TAG, "${providerName(provider)} search failed: ${e.javaClass.simpleName}")
                             emptyList()
                         }
                         bestCandidate(provider, results, request)?.let { listOf(it) }
@@ -80,9 +83,12 @@ class InstalledProvidersSource(private val context: Context? = null) : AllPlaySo
             }.awaitAll().flatten()
         }
 
-        if (found.isNotEmpty()) {
-            Log.d(TAG, "Found ${found.size} candidate(s) from ${providers.size} installed providers for '${request.title}'")
-        }
+        Log.d(
+            TAG,
+            "Scanned ${providers.size} providers in ${System.currentTimeMillis() - started}ms " +
+                "queries=${queries.size} candidates=${found.size} errors=$providerErrors " +
+                "for '${request.title}'"
+        )
         return found
             .distinctBy { "${it.sourceId}|${it.url}" }
     }
@@ -175,9 +181,18 @@ class InstalledProvidersSource(private val context: Context? = null) : AllPlaySo
         queries: List<String>
     ): List<SearchResponse> {
         val found = LinkedHashMap<String, SearchResponse>()
+        val started = System.nanoTime()
         for (query in queries) {
+            val elapsedMs = (System.nanoTime() - started) / 1_000_000L
+            val remaining = PROVIDER_SEARCH_TIMEOUT_MS - elapsedMs
+            if (remaining < 300L) break
             try {
-                provider.search(query)?.forEach { item ->
+                // Timeout each query separately and keep what already came back.
+                // A single hung query must never discard earlier valid results.
+                val results = withTimeoutOrNull(minOf(PER_QUERY_TIMEOUT_MS, remaining)) {
+                    provider.search(query)
+                }
+                results?.forEach { item ->
                     val name = try { item.name } catch (_: Throwable) { "" }
                     val url = try { item.url } catch (_: Throwable) { "" }
                     if (name.isNotBlank() && url.isNotBlank()) {
@@ -224,10 +239,7 @@ class InstalledProvidersSource(private val context: Context? = null) : AllPlaySo
         if (!typeAllowed(type, request)) return -1
         val name = try { item.name.orEmpty() } catch (_: Throwable) { "" }
         if (name.isBlank()) return -1
-        var score = maxOf(
-            titleScore(request.title, name),
-            if (request.originalTitle.isNotBlank()) titleScore(request.originalTitle, name) else 0
-        )
+        var score = bestTitleScore(request, name)
         if (score < MIN_TITLE_SCORE) return -1
         if (request.isAnime && type in ANIME_TYPES) score += 8
         if (!request.isAnime && type in NORMAL_TYPES) score += 5
@@ -235,7 +247,8 @@ class InstalledProvidersSource(private val context: Context? = null) : AllPlaySo
         val year = request.year
         if (year != null) {
             val foundYear = Regex("(19|20)\\d{2}").find(name)?.value?.toIntOrNull()
-            if (foundYear == year) score += 6
+            if (foundYear == year) score += 8
+            else if (foundYear != null) score -= 12
         }
         return score
     }
@@ -251,9 +264,11 @@ class InstalledProvidersSource(private val context: Context? = null) : AllPlaySo
             }
         } else {
             if (wantsSeries) {
-                type == TvType.TvSeries || type == TvType.AsianDrama || type == TvType.Cartoon || type == TvType.Others
+                type == TvType.TvSeries || type == TvType.AsianDrama || type == TvType.Cartoon ||
+                    type == TvType.Anime || type == TvType.Others
             } else {
-                type == TvType.Movie || type == TvType.Documentary || type == TvType.Others
+                type == TvType.Movie || type == TvType.Documentary || type == TvType.AnimeMovie ||
+                    type == TvType.OVA || type == TvType.Others
             }
         }
     }
@@ -402,9 +417,10 @@ class InstalledProvidersSource(private val context: Context? = null) : AllPlaySo
 
     companion object {
         private const val TAG = "AllPlay/Installed"
-        private const val MAX_SEARCH_PARALLEL = 12
-        private const val PROVIDER_SEARCH_TIMEOUT_MS = 6_000L
-        private const val MIN_TITLE_SCORE = 45
+        private const val MAX_SEARCH_PARALLEL = 16
+        private const val PROVIDER_SEARCH_TIMEOUT_MS = 5_200L
+        private const val PER_QUERY_TIMEOUT_MS = 2_300L
+        private const val MIN_TITLE_SCORE = 42
 
         private const val CLASS_PREFIX = "com.allforu."
 
@@ -449,10 +465,23 @@ class InstalledProvidersSource(private val context: Context? = null) : AllPlaySo
         )
 
         fun availableProviders(): List<MainAPI> {
-            val loaded = try {
-                APIHolder.allProviders.toList()
+            // CloudStream's runtime registry is APIHolder.apis (plugin mappings
+            // are added there by addPluginMapping).  allProviders is a legacy
+            // registry that is often empty at runtime, so read both and union
+            // them to stay compatible with every CloudStream build.
+            val loaded = ArrayList<MainAPI>()
+            try {
+                loaded.addAll(APIHolder.apis.toList())
             } catch (t: Throwable) {
-                Log.w(TAG, "APIHolder unavailable: ${t.javaClass.simpleName}")
+                Log.w(TAG, "APIHolder.apis unavailable: ${t.javaClass.simpleName}")
+            }
+            try {
+                loaded.addAll(APIHolder.allProviders.toList())
+            } catch (t: Throwable) {
+                Log.w(TAG, "APIHolder.allProviders unavailable: ${t.javaClass.simpleName}")
+            }
+            if (loaded.isEmpty()) {
+                Log.w(TAG, "APIHolder returned no providers at all")
                 return emptyList()
             }
             return loaded
@@ -461,6 +490,15 @@ class InstalledProvidersSource(private val context: Context? = null) : AllPlaySo
                 .distinctBy { provider -> providerKey(provider) }
                 .toList()
         }
+
+        private fun apiRegistryCount(): Int {
+            val apis = try { APIHolder.apis.size } catch (_: Throwable) { 0 }
+            val all = try { APIHolder.allProviders.size } catch (_: Throwable) { 0 }
+            return apis + all
+        }
+
+        private fun providerName(provider: MainAPI): String =
+            try { provider.name.orEmpty().ifBlank { provider.javaClass.simpleName } } catch (_: Throwable) { provider.javaClass.simpleName }
 
         fun installedCount(): Int = availableProviders().size
 

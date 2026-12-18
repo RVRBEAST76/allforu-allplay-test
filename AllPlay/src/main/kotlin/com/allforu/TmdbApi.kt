@@ -17,7 +17,12 @@ data class TmdbItem(
     val rating: Double,
     val genres: List<String>,
     val originalLanguage: String,
-    val isAnime: Boolean
+    val isAnime: Boolean,
+    /** Alternative titles + localized translations returned by the details endpoint. */
+    val aliases: List<String> = emptyList(),
+    /** ISO-639-1 language code -> localized title / name. */
+    val translations: Map<String, String> = emptyMap(),
+    val imdbId: String = ""
 )
 
 data class TmdbEpisode(
@@ -46,37 +51,63 @@ data class TmdbSeriesMeta(
 )
 
 /**
- * Thin TMDB v3 client.  Both a normal v3 API key and a v4 Read Access Token
- * (JWT) are accepted from the AllPlay settings page.
+ * Thin TMDB v3 client.  Both v4 Read Access Tokens (JWT) and normal v3 API
+ * keys are accepted.  Multiple credentials are tried in order, so one revoked
+ * credential never breaks AllPlay metadata/search.
  */
-class TmdbApi(private val key: String) {
+class TmdbApi private constructor(
+    private val credentials: List<String>,
+    private val trackPreferred: Boolean
+) {
+    constructor() : this(AllPlaySecrets.tmdbCredentials, true)
+    constructor(key: String) : this(listOf(key), false)
+
     private val mapper = jacksonObjectMapper()
-    private val bearer = key.startsWith("eyJ")
 
-    private val headers: Map<String, String>
-        get() = if (bearer) {
-            mapOf(
-                "Accept" to "application/json",
-                "Authorization" to "Bearer $key"
-            )
-        } else {
-            mapOf("Accept" to "application/json")
-        }
-
-    private suspend fun get(path: String, params: Map<String, String> = emptyMap()): JsonNode {
-        if (key.isBlank()) throw RuntimeException("TMDB API key missing")
+    private fun queryString(key: String, bearer: Boolean, params: Map<String, String>): String {
         val allParams = LinkedHashMap<String, String>()
         allParams.putAll(params)
         if (!bearer) allParams["api_key"] = key
-        val query = allParams.entries.joinToString("&") { (k, v) ->
+        return allParams.entries.joinToString("&") { (k, v) ->
             "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(v, "UTF-8")}"
         }
-        val url = "https://api.themoviedb.org/3$path" + if (query.isBlank()) "" else "?$query"
-        val response = app.get(url, headers = headers, timeout = 30L)
-        if (response.code !in 200..299) {
+    }
+
+    private suspend fun get(path: String, params: Map<String, String> = emptyMap()): JsonNode {
+        val creds = credentials.filter { it.isNotBlank() }
+        if (creds.isEmpty()) throw RuntimeException("TMDB API key missing")
+        val start = if (trackPreferred) {
+            AllPlaySecrets.preferredCredential.get().mod(creds.size)
+        } else 0
+        var lastError: RuntimeException? = null
+        for (attempt in creds.indices) {
+            val index = if (trackPreferred) (start + attempt) % creds.size else attempt
+            val key = creds[index]
+            val bearer = key.startsWith("eyJ")
+            val query = queryString(key, bearer, params)
+            val url = "https://api.themoviedb.org/3$path" + if (query.isBlank()) "" else "?$query"
+            val headers = if (bearer) {
+                mapOf(
+                    "Accept" to "application/json",
+                    "Authorization" to "Bearer $key"
+                )
+            } else {
+                mapOf("Accept" to "application/json")
+            }
+            val response = app.get(url, headers = headers, timeout = 30L)
+            if (response.code in 200..299) {
+                if (trackPreferred && AllPlaySecrets.preferredCredential.get() != index) {
+                    AllPlaySecrets.preferredCredential.set(index)
+                }
+                return mapper.readTree(response.text)
+            }
+            if (response.code == 401 || response.code == 403) {
+                lastError = RuntimeException("TMDB HTTP ${response.code}")
+                continue
+            }
             throw RuntimeException("TMDB HTTP ${response.code}")
         }
-        return mapper.readTree(response.text)
+        throw lastError ?: RuntimeException("TMDB authentication failed")
     }
 
     suspend fun testConnection(): Boolean {
@@ -136,7 +167,7 @@ class TmdbApi(private val key: String) {
                 "/movie/$id",
                 mapOf(
                     "language" to "en-US",
-                    "append_to_response" to "credits,external_ids"
+                    "append_to_response" to "credits,external_ids,alternative_titles,translations"
                 )
             )
             val item = parseItem(root, "movie", animeHint)
@@ -148,7 +179,7 @@ class TmdbApi(private val key: String) {
             "/tv/$id",
             mapOf(
                 "language" to "en-US",
-                "append_to_response" to "credits,external_ids"
+                "append_to_response" to "credits,external_ids,alternative_titles,translations"
             )
         )
         val item = parseItem(root, "tv", animeHint)
@@ -197,7 +228,7 @@ class TmdbApi(private val key: String) {
                 "/movie/$id",
                 mapOf(
                     "language" to "en-US",
-                    "append_to_response" to "credits,external_ids"
+                    "append_to_response" to "credits,external_ids,alternative_titles,translations"
                 )
             )
             val item = parseItem(root, "movie", animeHint)
@@ -208,7 +239,7 @@ class TmdbApi(private val key: String) {
             "/tv/$id",
             mapOf(
                 "language" to "en-US",
-                "append_to_response" to "credits,external_ids"
+                "append_to_response" to "credits,external_ids,alternative_titles,translations"
             )
         )
         val item = parseItem(root, "tv", animeHint)
@@ -279,6 +310,28 @@ class TmdbApi(private val key: String) {
         val rating = node.path("vote_average").asDouble(0.0).let {
             if (it.isFinite() && it > 0.0) it else 0.0
         }
+        val aliases = LinkedHashSet<String>()
+        val altRoot = node.path("alternative_titles")
+        val altNodes = altRoot.path("titles").array() + altRoot.path("results").array()
+        for (alt in altNodes) {
+            val value = alt.text("title").trim()
+            if (value.isNotEmpty() && !value.equals(title, true) && !value.equals(originalTitle, true)) {
+                aliases.add(value)
+            }
+        }
+        val translations = LinkedHashMap<String, String>()
+        node.path("translations").path("translations").array().forEach { tr ->
+            val code = tr.text("iso_639_1").trim().lowercase()
+            val data = tr.path("data")
+            val localized = data.text("title").ifBlank { data.text("name") }.trim()
+            if (code.isNotBlank() && localized.isNotBlank()) {
+                translations.putIfAbsent(code, localized)
+            }
+        }
+        for (value in translations.values) {
+            if (!value.equals(title, true) && !value.equals(originalTitle, true)) aliases.add(value)
+        }
+        val imdbId = node.path("external_ids").text("imdb_id").ifBlank { node.text("imdb_id") }.trim()
 
         return TmdbItem(
             id = id,
@@ -292,7 +345,10 @@ class TmdbApi(private val key: String) {
             rating = rating,
             genres = genreNames,
             originalLanguage = originalLanguage,
-            isAnime = isAnime
+            isAnime = isAnime,
+            aliases = aliases.take(60),
+            translations = translations,
+            imdbId = imdbId
         )
     }
 
