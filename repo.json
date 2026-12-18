@@ -1,9 +1,8 @@
 {
-  "name": "AllPlay Test",
-  "description": "Unlisted AllPlay test repository (not live)",
+  "name": "AllPlay Test (Removed)",
+  "description": "AllPlay has been completely removed from this repository",
   "manifestVersion": 1,
   "pluginLists": [
     "https://raw.githubusercontent.com/RVRBEAST76/allforu-allplay-test/main/plugins.json"
-  ],
-  "iconUrl": "https://raw.githubusercontent.com/RVRBEAST76/allforu-allplay-test/main/assets/allplay.png"
+  ]
 }
