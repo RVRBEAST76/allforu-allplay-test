@@ -47,6 +47,7 @@ class WebDiscoverySource(private val context: Context? = null) : AllPlaySource {
     private val searchCache = ConcurrentHashMap<String, CacheEntry<List<SearchHit>>>()
     private val pageCache = ConcurrentHashMap<String, CacheEntry<String>>()
     private val refGate = Semaphore(MAX_PARALLEL_REFS)
+    private val hostGate = Semaphore(MAX_PARALLEL_HOST_RESOLVES)
 
     private data class CacheEntry<T>(val at: Long, val value: T)
 
@@ -593,7 +594,10 @@ class WebDiscoverySource(private val context: Context? = null) : AllPlaySource {
 
     private suspend fun safeHostResolve(url: String, referer: String, timeoutMs: Long): List<AllPlayLink> {
         return try {
-            refGate.withPermit {
+            // Use a separate gate from refGate: refGate is already held by
+            // the outer ref task, and acquiring the same non-reentrant
+            // Semaphore again would deadlock under load.
+            hostGate.withPermit {
                 withTimeoutOrNull(timeoutMs) {
                     AllPlayHostResolver.resolve(url, referer)
                 } ?: emptyList()
@@ -834,6 +838,7 @@ class WebDiscoverySource(private val context: Context? = null) : AllPlaySource {
         private const val MAX_CANDIDATES = 12
         private const val MAX_PER_HOST = 2
         private const val MAX_PARALLEL_REFS = 6
+        private const val MAX_PARALLEL_HOST_RESOLVES = 8
         private const val REF_TIMEOUT_MS = 6_500L
         private const val MAX_EMBED_REFS = 10
         private const val MAX_LINKS = 32

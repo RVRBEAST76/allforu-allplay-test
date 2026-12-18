@@ -20,7 +20,7 @@
     "url": "https://raw.githubusercontent.com/RVRBEAST76/allforu-allplay-test/main/builds/AllPlay-v6.cs3",
     "description": "AllPlay Test v6 - settings-only browser + parallel multi-source engine. Fixed TMDB credentials/aliases (alternative titles, translations, IMDb), dynamic installed AllForU providers via APIHolder.apis union, alias-aware matching, LaMovie lightweight episode lookup + Vimeos challenge + Voe, rebuilt Web Scan (SearXNG JSON + engines, OK.ru/Dailymotion/Vimeos resolvers, nested embeds, episode-aware filtering), 197 languages, MovieBox + LaMovie + installed VOD sources, all-language direct URL list with Play. VidSrc removed.",
     "iconUrl": "https://raw.githubusercontent.com/RVRBEAST76/allforu-allplay-test/main/assets/allplay.png",
-    "fileHash": "sha256-cab23e259c86e6301045e6b5b529c223d67502614da707d1f190daecda66a944",
-    "fileSize": 207842
+    "fileHash": "sha256-afd05bdd1b91c2fb46c26d2caf6ccf753d366c29fe7c92a81a3c8c8f0f9d5e1e",
+    "fileSize": 207907
   }
 ]
