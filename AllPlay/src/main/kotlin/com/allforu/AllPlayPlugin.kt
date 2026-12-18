@@ -18,6 +18,7 @@ class AllPlayPlugin : Plugin() {
         try {
             AllPlayEngine.register(MovieBoxSourceAdapter(context))
             AllPlayEngine.register(LaMovieSourceAdapter(context))
+            AllPlayEngine.register(WebDiscoverySource(context))
         } catch (_: Exception) {
         }
         registerMainAPI(AllPlayProvider())

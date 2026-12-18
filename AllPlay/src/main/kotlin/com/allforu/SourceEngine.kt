@@ -1,5 +1,12 @@
 package com.allforu
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.sync.withPermit
+
 /**
  * Source adapter contract for AllPlay.
  *
@@ -53,15 +60,18 @@ interface AllPlaySource {
     val id: String
     val name: String
 
+    /** Budget for discovery (search/browse) so one slow site cannot hold the whole scan. */
+    val timeoutMs: Long get() = 25_000L
+
+    /** Budget for resolving a single candidate page / embed. */
+    val candidateTimeoutMs: Long get() = 18_000L
+
     /** Search or browse this site for a matching movie / episode. */
     suspend fun find(request: AllPlayRequest): List<AllPlayCandidate>
 
     /** Resolve a candidate's player page / embed into direct stream links. */
     suspend fun resolve(candidate: AllPlayCandidate, request: AllPlayRequest): List<AllPlayLink>
 }
-
-/** Shared host resolvers (streamtape, doodstream, filemoon, etc.) can live here. */
-object AllPlayHostResolver
 
 object AllPlayEngine {
     private val adapters = ArrayList<AllPlaySource>()
@@ -81,18 +91,43 @@ object AllPlayEngine {
 
     suspend fun resolve(request: AllPlayRequest): List<AllPlayLink> {
         val preferred = request.languages.map { it.lowercase() }
-        val all = ArrayList<AllPlayLink>()
-        for (source in sources()) {
-            try {
-                val candidates = source.find(request)
-                for (candidate in candidates) {
+        // All sources run in parallel.  Within a source, candidates are also
+        // resolved in parallel (bounded by a small semaphore) and each one has
+        // its own timeout, so one slow/blocked website cannot throw away links
+        // that other websites already returned.
+        val all = coroutineScope {
+            sources().map { source ->
+                async {
                     try {
-                        all.addAll(source.resolve(candidate, request))
+                        val candidates = withTimeoutOrNull(source.timeoutMs) {
+                            source.find(request)
+                        } ?: emptyList()
+                        if (candidates.isEmpty()) return@async emptyList()
+                        val gate = kotlinx.coroutines.sync.Semaphore(4)
+                        coroutineScope {
+                            candidates.map { candidate ->
+                                async {
+                                    gate.withPermit {
+                                        try {
+                                            withTimeoutOrNull(source.candidateTimeoutMs) {
+                                                source.resolve(candidate, request)
+                                            } ?: emptyList()
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (_: Exception) {
+                                            emptyList()
+                                        }
+                                    }
+                                }
+                            }.awaitAll().flatten()
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (_: Exception) {
+                        emptyList()
                     }
                 }
-            } catch (_: Exception) {
-            }
+            }.awaitAll().flatten()
         }
 
         return all

@@ -182,7 +182,7 @@ private class AllPlaySettingsScreen(private val act: Activity) {
             setPadding(0, dp(6), 0, 0)
         }
         footer.addView(
-            label("Sources: MovieBox · LaMovie  ·  direct links + CloudStream player", 9.5f, C_SUB),
+            label("Sources: MovieBox · LaMovie · Web Scan  ·  parallel engine + host resolvers", 9.5f, C_SUB),
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         )
         root.addView(footer, lpMatchWrap())
