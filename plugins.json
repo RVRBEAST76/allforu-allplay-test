@@ -1,6 +1,6 @@
 [
   {
-    "version": 4,
+    "version": 5,
     "internalName": "AllPlay",
     "name": "AllPlay Test",
     "pluginClassName": "com.allforu.AllPlayPlugin",
@@ -17,10 +17,10 @@
       "AnimeMovie"
     ],
     "repositoryUrl": "https://github.com/RVRBEAST76/allforu-allplay-test",
-    "url": "https://raw.githubusercontent.com/RVRBEAST76/allforu-allplay-test/main/builds/AllPlay-v4.cs3",
-    "description": "AllPlay Test v4 - settings-only browser + parallel multi-source engine: TMDB search/posters, MovieBox + LaMovie + Web Scan (Google/Bing/Yahoo/DuckDuckGo discovery + generic site scraper), Doodstream/MixDrop and app extractor resolvers, language/quality filters, direct URL list and Play.",
+    "url": "https://raw.githubusercontent.com/RVRBEAST76/allforu-allplay-test/main/builds/AllPlay-v5.cs3",
+    "description": "AllPlay Test v5 - settings-only browser + parallel multi-source engine: TMDB search/posters, all installed AllForU VOD providers (dynamic APIHolder search/load/loadLinks, all 197 languages), MovieBox + LaMovie + VidSrc + Web Scan (11 search engines + generic site scraper), Doodstream/MixDrop/app extractor resolvers, HLS/DASH format handling, all-language direct URL list with Play.",
     "iconUrl": "https://raw.githubusercontent.com/RVRBEAST76/allforu-allplay-test/main/assets/allplay.png",
-    "fileHash": "sha256-c131105f89580adf8092a59c11e721702b42c0f6e241593b2de1776cb0a93c3d",
-    "fileSize": 204698
+    "fileHash": "sha256-0531764d3d5f70a3702eeb8cb74fe869d3cc65e61e8322660c3644181de3f9c5",
+    "fileSize": 187990
   }
 ]

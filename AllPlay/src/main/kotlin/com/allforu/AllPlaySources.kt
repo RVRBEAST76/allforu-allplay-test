@@ -104,7 +104,9 @@ class MovieBoxSourceAdapter(private val context: Context? = null) : AllPlaySourc
         request: AllPlayRequest
     ): List<AllPlayLink> {
         val provider = newProvider()
-        provider.languageFilter = request.languages
+        // Show every audio track the source returns; the UI ranks the
+        // selected language first instead of hiding other languages.
+        provider.languageFilter = emptySet()
         val subs = ArrayList<AllPlaySubtitle>()
         val out = ArrayList<AllPlayLink>()
         val ok = try {
@@ -131,17 +133,12 @@ class MovieBoxSourceAdapter(private val context: Context? = null) : AllPlaySourc
                     else -> "Auto"
                 }
                 val lang = parsedLang.ifBlank { "Multi" }
-                if (request.languages.isNotEmpty() &&
-                    !request.languages.any { wanted -> languageMatches(lang, wanted) }
-                ) {
-                    return@loadLinks
-                }
                 out.add(
                     AllPlayLink(
                         sourceName = name,
                         label = buildString {
                             if (lang.isNotBlank()) append(lang)
-                            if (parsedQuality.isNotBlank()) {
+                            if (parsedQuality.isNotBlank() && parsedQuality != "Auto") {
                                 if (isNotEmpty()) append(" · ")
                                 append(parsedQuality)
                             }
@@ -151,7 +148,8 @@ class MovieBoxSourceAdapter(private val context: Context? = null) : AllPlaySourc
                         quality = parsedQuality,
                         headers = link.headers.orEmpty(),
                         referer = link.referer.orEmpty(),
-                        subtitles = subs.toList()
+                        subtitles = subs.toList(),
+                        format = AllPlayHostResolver.mediaFormat(link.url, link.type)
                     )
                 )
             }
@@ -170,16 +168,7 @@ class LaMovieSourceAdapter(private val context: Context? = null) : AllPlaySource
 
     private fun newProvider(): LaMovieProvider = LaMovieProvider()
 
-    private fun wantsSpanish(request: AllPlayRequest): Boolean {
-        if (request.languages.isEmpty()) return true
-        return request.languages.any {
-            it.equals("Spanish", true) || it.equals("Multi", true) || it.equals("Auto", true) ||
-                it.contains("spanish", true) || it.equals("es", true)
-        }
-    }
-
     override suspend fun find(request: AllPlayRequest): List<AllPlayCandidate> {
-        if (!wantsSpanish(request)) return emptyList()
         val provider = newProvider()
         val queries = listOf(request.title, request.originalTitle)
             .map { it.trim() }.filter { it.isNotEmpty() }.distinct()
@@ -244,7 +233,6 @@ class LaMovieSourceAdapter(private val context: Context? = null) : AllPlaySource
         candidate: AllPlayCandidate,
         request: AllPlayRequest
     ): List<AllPlayLink> {
-        if (!wantsSpanish(request)) return emptyList()
         val provider = newProvider()
         val subs = ArrayList<AllPlaySubtitle>()
         val out = ArrayList<AllPlayLink>()
@@ -268,13 +256,14 @@ class LaMovieSourceAdapter(private val context: Context? = null) : AllPlaySource
                 out.add(
                     AllPlayLink(
                         sourceName = name,
-                        label = "Spanish · $parsedQuality",
+                        label = if (parsedQuality == "Auto") "Spanish" else "Spanish · $parsedQuality",
                         url = link.url,
                         language = "Spanish",
                         quality = parsedQuality,
                         headers = link.headers.orEmpty(),
                         referer = link.referer.orEmpty(),
-                        subtitles = subs.toList()
+                        subtitles = subs.toList(),
+                        format = AllPlayHostResolver.mediaFormat(link.url, link.type)
                     )
                 )
             }
@@ -287,15 +276,15 @@ class LaMovieSourceAdapter(private val context: Context? = null) : AllPlaySource
     }
 }
 
-private fun normalizeTitle(value: String): String =
+internal fun normalizeTitle(value: String): String =
     value.lowercase()
         .replace(Regex("\\[[^\\]]*]"), " ")
         .replace(Regex("\\([^)]*\\)"), " ")
-        .replace(Regex("[^a-z0-9\\s]"), " ")
+        .replace(Regex("[^\\p{L}\\p{N}\\s]"), " ")
         .replace(Regex("\\s+"), " ")
         .trim()
 
-private fun titleScore(target: String, candidate: String): Int {
+internal fun titleScore(target: String, candidate: String): Int {
     val t = normalizeTitle(target)
     val c = normalizeTitle(candidate)
     if (t.isEmpty() || c.isEmpty()) return 0
@@ -307,14 +296,4 @@ private fun titleScore(target: String, candidate: String): Int {
     val inter = tt.count { it in cc }
     val union = tt.size + cc.size - inter
     return 35 + (inter * 50 / union.coerceAtLeast(1))
-}
-
-private fun languageMatches(label: String, wanted: String): Boolean {
-    val l = label.trim().lowercase()
-    val w = wanted.trim().lowercase()
-    if (w.isEmpty() || w == "multi" || w == "auto") return true
-    if (l.contains(w)) return true
-    if (w == "english" && (l.contains("original") || l == "en")) return true
-    if (w == "japanese" && l.contains("original")) return true
-    return false
 }

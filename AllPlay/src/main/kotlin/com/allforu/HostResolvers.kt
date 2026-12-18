@@ -4,7 +4,9 @@ import android.util.Log
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.loadExtractor
+import kotlinx.coroutines.isActive
 import java.net.URI
 import java.net.URLDecoder
 
@@ -63,6 +65,20 @@ object AllPlayHostResolver {
 
     fun isDirectMedia(url: String): Boolean = MEDIA_REGEX.containsMatchIn(url)
 
+    fun mediaFormat(url: String, type: ExtractorLinkType? = null): String {
+        val lower = url.lowercase()
+        return when {
+            type == ExtractorLinkType.M3U8 -> "hls"
+            type == ExtractorLinkType.DASH -> "dash"
+            type == ExtractorLinkType.VIDEO -> "video"
+            lower.contains(".m3u8") -> "hls"
+            lower.contains(".mpd") -> "dash"
+            lower.contains(".mp4") || lower.contains(".mkv") ||
+                lower.contains(".webm") || lower.contains(".mov") -> "video"
+            else -> ""
+        }
+    }
+
     fun hostOf(url: String): String = try {
         URI(url.trim()).host?.lowercase().orEmpty().removePrefix("www.")
     } catch (_: Exception) {
@@ -101,7 +117,8 @@ object AllPlayHostResolver {
                     language = "",
                     quality = qualityFromUrl(clean),
                     headers = browserHeaders(referer),
-                    referer = referer
+                    referer = referer,
+                    format = mediaFormat(clean)
                 )
             )
         }
@@ -125,7 +142,7 @@ object AllPlayHostResolver {
                     }
                 }
             ) { link: ExtractorLink ->
-                val lang = guessLanguages(link.name).firstOrNull().orEmpty()
+                val lang = guessLanguages(listOf(link.name, link.source).joinToString(" ")).firstOrNull().orEmpty()
                 out.add(
                     AllPlayLink(
                         sourceName = "Web · ${hostOf(clean).ifBlank { link.source.ifBlank { "Player" } }}",
@@ -135,12 +152,14 @@ object AllPlayHostResolver {
                         quality = if (link.quality > 0) "${link.quality}p" else qualityFromUrl(link.url),
                         headers = link.headers.orEmpty(),
                         referer = link.referer.ifBlank { referer },
-                        subtitles = subtitles.toList()
+                        subtitles = subtitles.toList(),
+                        format = mediaFormat(link.url, link.type)
                     )
                 )
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
+            if (!kotlinx.coroutines.currentCoroutineContext().isActive) throw e
+            false
         } catch (e: Exception) {
             Log.d("AllForU", "host resolver failed host=${hostOf(clean)}: ${e.message}")
             false
@@ -220,7 +239,8 @@ object AllPlayHostResolver {
                     "Referer" to url,
                     "User-Agent" to browserHeaders(url)["User-Agent"].orEmpty()
                 ),
-                referer = url
+                referer = url,
+                format = mediaFormat(direct)
             )
         )
     }
@@ -248,7 +268,8 @@ object AllPlayHostResolver {
                 language = "",
                 quality = quality,
                 headers = browserHeaders(referer) + mapOf("Referer" to url),
-                referer = url
+                referer = url,
+                format = mediaFormat(media)
             )
         )
     }
@@ -293,17 +314,33 @@ object AllPlayHostResolver {
                 }
             }
         }
-        if (!host.contains("google.", true) && !host.contains("bing.", true) &&
-            !host.contains("duckduckgo.", true) && !host.endsWith("google.com") &&
-            !host.contains("yahoo.", true)
-        ) return value
+        val knownRedirectHost = host.contains("google.", true) || host.contains("bing.", true) ||
+            host.contains("duckduckgo.", true) || host.endsWith("google.com") ||
+            host.contains("yahoo.", true) || host.contains("brave.com", true) ||
+            host.contains("startpage.com", true) || host.contains("ecosia.org", true) ||
+            host.contains("qwant.com", true)
+        if (!knownRedirectHost) return value
         return try {
             val uri = URI(value)
             val query = uri.rawQuery.orEmpty()
-            val param = query.split('&').firstOrNull { it.startsWith("q=") || it.startsWith("u=") || it.startsWith("uddg=") || it.startsWith("url=") }
+            val param = query.split('&').firstOrNull {
+                it.startsWith("q=") || it.startsWith("u=") || it.startsWith("uddg=") ||
+                    it.startsWith("url=") || it.startsWith("query=") || it.startsWith("target=")
+            }
             if (param == null) value else {
                 val encoded = param.substringAfter('=')
-                val decoded = URLDecoder.decode(encoded, "UTF-8")
+                var decoded = URLDecoder.decode(encoded, "UTF-8")
+                // Bing occasionally wraps redirect targets with an "a1" prefix
+                // before the base64 payload.
+                if (!decoded.startsWith("http", true) && decoded.startsWith("a1")) {
+                    val b64 = decoded.substring(2).replace('-', '+').replace('_', '/')
+                    val padded = b64 + "=".repeat((4 - b64.length % 4) % 4)
+                    decoded = try {
+                        String(android.util.Base64.decode(padded, android.util.Base64.DEFAULT), Charsets.UTF_8)
+                    } catch (_: Exception) {
+                        decoded
+                    }
+                }
                 if (decoded.startsWith("http", true)) decoded else value
             }
         } catch (_: Exception) {
@@ -333,10 +370,5 @@ object AllPlayHostResolver {
         }
     }
 
-    private fun guessLanguages(text: String): List<String> {
-        val lower = text.lowercase()
-        val known = listOf("tamil", "english", "hindi", "telugu", "malayalam", "kannada",
-            "spanish", "japanese", "korean", "multi")
-        return known.filter { lower.contains(it) }.map { it.replaceFirstChar { c -> c.uppercase() } }
-    }
+    private fun guessLanguages(text: String): List<String> = AllPlayLanguages.detect(text).take(3)
 }

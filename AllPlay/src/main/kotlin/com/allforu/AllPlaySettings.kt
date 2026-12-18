@@ -1,6 +1,7 @@
 package com.allforu
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.app.Dialog
 import android.content.Context
 import android.content.ContextWrapper
@@ -12,7 +13,9 @@ import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
+import android.text.Editable
 import android.text.TextUtils
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -89,6 +92,7 @@ private class AllPlaySettingsScreen(private val act: Activity) {
     private val C_RED = Color.rgb(255, 107, 122)
 
     private var dialog: Dialog? = null
+    private var languageDialog: AlertDialog? = null
     private var bodyHost: FrameLayout? = null
 
     private val api = TmdbApi(AllPlaySecrets.tmdbApiKey)
@@ -140,6 +144,7 @@ private class AllPlaySettingsScreen(private val act: Activity) {
                 catalogSeq++
                 detailSeq++
                 linkSeq++
+                try { languageDialog?.dismiss() } catch (_: Exception) {}
                 try { io.shutdownNow() } catch (_: Exception) {}
                 try { posterExecutor.shutdownNow() } catch (_: Exception) {}
             }
@@ -181,8 +186,17 @@ private class AllPlaySettingsScreen(private val act: Activity) {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(6), 0, 0)
         }
+        val installed = try { InstalledProvidersSource.installedCount() } catch (_: Throwable) { 0 }
+        val sourcesLine = if (installed > 0) {
+            "Sources: MovieBox · LaMovie · Web Scan · VidSrc · $installed AllForU providers"
+        } else {
+            "Sources: MovieBox · LaMovie · Web Scan · VidSrc · AllForU providers: none loaded"
+        }
         footer.addView(
-            label("Sources: MovieBox · LaMovie · Web Scan  ·  parallel engine + host resolvers", 9.5f, C_SUB),
+            label(sourcesLine, 9f, C_SUB).apply {
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            },
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         )
         root.addView(footer, lpMatchWrap())
@@ -207,7 +221,7 @@ private class AllPlaySettingsScreen(private val act: Activity) {
         titles.addView(label("AllPlay", 21f, C_TEXT, true).apply {
             setPadding(dp(10), 0, 0, 0)
         })
-        titles.addView(label("Search · Language · Direct Links · Play", 10f, C_SUB).apply {
+        titles.addView(label("Search · ${AllPlayPrefs.languages.size} languages · Direct Links · Play", 10f, C_SUB).apply {
             setPadding(dp(10), dp(2), 0, 0)
         })
         row.addView(titles, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -573,7 +587,7 @@ private class AllPlaySettingsScreen(private val act: Activity) {
         renderEpisodeChips()
         renderLanguageChips()
         renderQualityChips()
-        setLinksStatus("Searching sources for $selectedLanguage…", C_GOLD)
+        setLinksStatus(searchingStatus(), C_GOLD)
         linksList?.removeAllViews()
 
         findLinks()
@@ -780,7 +794,7 @@ private class AllPlaySettingsScreen(private val act: Activity) {
                     currentEpisodes = emptyList()
                     renderSeasonChips()
                     renderEpisodeChips()
-                    setLinksStatus("Searching Season $selectedSeason Episode $selectedEpisode…", C_GOLD)
+                    setLinksStatus(searchingStatus(), C_GOLD)
                     linksList?.removeAllViews()
                     loadSeasonEpisodes(season)
                     findLinks()
@@ -830,7 +844,7 @@ private class AllPlaySettingsScreen(private val act: Activity) {
                 if (ep != selectedEpisode) {
                     selectedEpisode = ep
                     renderEpisodeChips()
-                    setLinksStatus("Searching Season $selectedSeason Episode $ep…", C_GOLD)
+                    setLinksStatus(searchingStatus(), C_GOLD)
                     linksList?.removeAllViews()
                     findLinks()
                 }
@@ -854,24 +868,160 @@ private class AllPlaySettingsScreen(private val act: Activity) {
         box.addView(label("LANGUAGE / AUDIO", 10.5f, C_GOLD, true).apply {
             setPadding(0, dp(10), 0, dp(4))
         }, lpMatchWrap())
+        val quick = LinkedHashSet<String>(AllPlayPrefs.quickLanguages)
+        if (selectedLanguage !in quick) quick.add(selectedLanguage)
         box.addView(
             chipGrid(
-                items = AllPlayPrefs.languages,
+                items = quick.toList(),
                 columns = 3,
                 isSelected = { it == selectedLanguage },
-                onClick = { lang ->
-                    selectedLanguage = lang
-                    currentDetail?.let {
-                        AllPlayPrefs.setLanguages(act, sectionFor(it), linkedSetOf(lang))
-                    }
-                    renderLanguageChips()
-                    setLinksStatus("Searching sources for $selectedLanguage…", C_GOLD)
-                    linksList?.removeAllViews()
-                    findLinks()
-                }
+                onClick = { lang -> chooseLanguage(lang) }
             ),
             lpMatchWrap()
         )
+        val allButton = label(
+            "🌐 ALL LANGUAGES · ${AllPlayPrefs.languages.size}  ·  selected: $selectedLanguage",
+            11f,
+            C_TEXT,
+            true
+        ).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            background = rounded(C_CARD2, 11f, C_GOLD)
+            isClickable = true
+            setOnClickListener { showAllLanguagesDialog() }
+        }
+        box.addView(allButton, lpMatchWrap().apply { topMargin = dp(7) })
+        box.addView(label(
+            "Tap ALL LANGUAGES to search the complete catalogue by name, code or native script.",
+            9.5f, C_SUB
+        ).apply {
+            setPadding(dp(3), dp(4), dp(3), 0)
+        }, lpMatchWrap())
+    }
+
+    private fun chooseLanguage(lang: String) {
+        selectedLanguage = lang
+        currentDetail?.let {
+            AllPlayPrefs.setLanguages(act, sectionFor(it), linkedSetOf(lang))
+        }
+        renderLanguageChips()
+        setLinksStatus(searchingStatus(), C_GOLD)
+        linksList?.removeAllViews()
+        findLinks()
+    }
+
+    private fun showAllLanguagesDialog() {
+        val container = LinearLayout(act).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(4))
+        }
+        container.addView(label("ALL LANGUAGES", 15f, C_TEXT, true), lpMatchWrap())
+        container.addView(label(
+            "${AllPlayPrefs.languages.size} choices · current: $selectedLanguage",
+            10f, C_ACCENT
+        ).apply {
+            setPadding(0, dp(3), 0, dp(9))
+        }, lpMatchWrap())
+
+        val search = EditText(act).apply {
+            hint = "Search language, code or native name…"
+            setHintTextColor(Color.rgb(105, 120, 152))
+            setTextColor(C_TEXT)
+            textSize = 13f
+            isSingleLine = true
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = rounded(C_CARD, 11f, Color.rgb(41, 58, 95))
+        }
+        container.addView(search, lpMatchWrap())
+
+        val list = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }
+        val scroll = ScrollView(act).apply {
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(list)
+        }
+        container.addView(
+            scroll,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(390)
+            ).apply { topMargin = dp(8) }
+        )
+
+        fun renderList(filter: String) {
+            list.removeAllViews()
+            val q = filter.trim().lowercase()
+            val filtered = if (q.isBlank()) {
+                AllPlayPrefs.languages
+            } else {
+                AllPlayPrefs.languages.filter { lang ->
+                    if (q == "multi") return@filter lang.equals("Multi", true)
+                    val info = AllPlayLanguages.info(lang)
+                    lang.lowercase().contains(q) ||
+                        (info != null && (
+                            info.name.lowercase().contains(q) ||
+                                info.code.lowercase().contains(q) ||
+                                info.nativeName.lowercase().contains(q) ||
+                                info.aliases.any { it.lowercase().contains(q) }
+                            ))
+                }
+            }
+            if (filtered.isEmpty()) {
+                list.addView(label("No language matches \"$filter\".", 11.5f, C_SUB).apply {
+                    setPadding(dp(8), dp(14), dp(8), dp(14))
+                }, lpMatchWrap())
+                return
+            }
+            for (lang in filtered) {
+                val info = AllPlayLanguages.info(lang)
+                val display = if (lang.equals("Multi", true)) {
+                    "Multi · multi-audio / unknown"
+                } else {
+                    info?.label ?: lang
+                }
+                val active = lang == selectedLanguage
+                val row = label(display, 12f, if (active) C_BG else C_TEXT, active).apply {
+                    setPadding(dp(12), dp(11), dp(12), dp(11))
+                    background = if (active) {
+                        GradientDrawable(
+                            GradientDrawable.Orientation.TL_BR,
+                            intArrayOf(C_ACCENT, C_ACCENT2)
+                        ).apply { cornerRadius = dp(10).toFloat() }
+                    } else {
+                        rounded(C_CARD, 10f)
+                    }
+                    isClickable = true
+                    setOnClickListener {
+                        chooseLanguage(lang)
+                        languageDialog?.dismiss()
+                    }
+                }
+                list.addView(row, lpMatchWrap().apply { topMargin = dp(3) })
+            }
+        }
+
+        search.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                renderList(s?.toString().orEmpty())
+            }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+        renderList("")
+
+        val dlg = AlertDialog.Builder(act)
+            .setView(container)
+            .setNegativeButton("CLOSE", null)
+            .create()
+        languageDialog = dlg
+        dlg.setOnDismissListener {
+            if (languageDialog === dlg) languageDialog = null
+        }
+        dlg.show()
+        try {
+            dlg.window?.setBackgroundDrawable(rounded(C_CARD, 18f, Color.rgb(44, 61, 98)))
+        } catch (_: Throwable) {
+        }
     }
 
     private fun renderQualityChips() {
@@ -915,6 +1065,7 @@ private class AllPlaySettingsScreen(private val act: Activity) {
         val quality = selectedQuality
         val season = selectedSeason
         val episode = selectedEpisode
+        setLinksStatus(searchingStatus(), C_GOLD)
         val request = AllPlayRequest(
             tmdbId = item.id,
             mediaType = item.mediaType,
@@ -941,6 +1092,12 @@ private class AllPlaySettingsScreen(private val act: Activity) {
         }
     }
 
+    private fun searchingStatus(): String {
+        val installed = try { InstalledProvidersSource.installedCount() } catch (_: Throwable) { 0 }
+        val extra = if (installed > 0) " + $installed AllForU providers" else ""
+        return "Scanning MovieBox · LaMovie · Web Scan · VidSrc$extra · $selectedLanguage…"
+    }
+
     private fun setLinksStatus(text: String, color: Int) {
         linksStatus?.text = text
         linksStatus?.setTextColor(color)
@@ -951,9 +1108,19 @@ private class AllPlaySettingsScreen(private val act: Activity) {
         list.removeAllViews()
         val all = currentLinks
         if (all.isEmpty()) {
-            setLinksStatus("No direct links found · $selectedLanguage", C_GOLD)
+            val installed = try { InstalledProvidersSource.installedCount() } catch (_: Throwable) { 0 }
+            setLinksStatus("NO DIRECT LINKS · $selectedLanguage", C_GOLD)
+            val message = buildString {
+                append("No playable link returned for this title. Scanned MovieBox, LaMovie, Web Scan and VidSrc")
+                if (installed > 0) {
+                    append(" plus $installed installed AllForU providers")
+                } else {
+                    append(". No AllForU provider plugins are loaded — install them from the AllForU repo to unlock every source")
+                }
+                append(". Try another language or title, or a different Season/Episode.")
+            }
             list.addView(label(
-                "Try another language, or switch to the movie/series and try again. Links come from MovieBox / LaMovie.",
+                message,
                 10.5f, C_SUB
             ).apply {
                 setPadding(0, dp(4), 0, 0)
@@ -961,23 +1128,36 @@ private class AllPlaySettingsScreen(private val act: Activity) {
             }, lpMatchWrap())
             return
         }
-        val matching = all.filter { link ->
-            link.language.isBlank() || languageMatches(link.language, selectedLanguage)
-        }
-        val show = if (matching.isNotEmpty()) matching else all
-        val sorted = show.sortedWith(
-            compareByDescending<AllPlayLink> { qualityRank(it.quality) }
+
+        val exactCount = all.count { AllPlayLanguages.strictlyMatches(it.language, selectedLanguage) }
+        val neutralCount = all.count { AllPlayLanguages.isNeutral(it.language) }
+        val sorted = all.sortedWith(
+            compareByDescending<AllPlayLink> { languageRank(it.language, selectedLanguage) }
+                .thenByDescending { qualityRank(it.quality) }
                 .thenByDescending { linkQualityMatches(it.quality, selectedQuality) }
+                .thenBy { it.sourceName.lowercase() }
         )
-        if (matching.isNotEmpty()) {
-            setLinksStatus("DIRECT LINKS · ${selectedLanguage.uppercase()} · ${sorted.size}", C_GREEN)
-        } else {
-            val langs = all.map { it.language }.filter { it.isNotBlank() }.distinct().joinToString(", ")
-            setLinksStatus("No $selectedLanguage link · available: $langs", C_GOLD)
+        val sources = all.map { it.sourceName }.filter { it.isNotBlank() }.distinct().size
+        val wantsMulti = selectedLanguage.equals("Multi", true) || selectedLanguage.equals("Auto", true)
+        val status = when {
+            wantsMulti -> "DIRECT LINKS · ${sorted.size} links · $sources sources"
+            exactCount > 0 -> buildString {
+                append("DIRECT LINKS · ${sorted.size} links · $selectedLanguage $exactCount")
+                if (neutralCount > 0) append(" · multi/unknown $neutralCount")
+            }
+            neutralCount > 0 -> "DIRECT LINKS · ${sorted.size} links · no $selectedLanguage tag · multi/unknown $neutralCount"
+            else -> "DIRECT LINKS · ${sorted.size} links · no $selectedLanguage tag · showing all languages"
         }
+        setLinksStatus(status, if (wantsMulti || exactCount > 0) C_GREEN else C_GOLD)
         for (link in sorted) {
             list.addView(linkCard(link), lpMatchWrap().apply { topMargin = dp(8) })
         }
+    }
+
+    private fun languageRank(label: String, selected: String): Int = when {
+        AllPlayLanguages.strictlyMatches(label, selected) -> 3
+        AllPlayLanguages.isNeutral(label) -> 2
+        else -> 0
     }
 
     private fun linkCard(link: AllPlayLink): View {
@@ -993,6 +1173,11 @@ private class AllPlaySettingsScreen(private val act: Activity) {
             if (link.label.isNotBlank()) append(" · ").append(link.label)
             if (link.language.isNotBlank() && !link.label.contains(link.language, true)) {
                 append(" · ").append(link.language)
+            }
+            if (link.quality.isNotBlank() && link.quality != "Auto" &&
+                !link.label.contains(link.quality, true) && !link.language.contains(link.quality, true)
+            ) {
+                append(" · ").append(link.quality)
             }
         }
         textCol.addView(label(title, 11.5f, C_TEXT, true), lpMatchWrap())
@@ -1033,15 +1218,8 @@ private class AllPlaySettingsScreen(private val act: Activity) {
         }
     }
 
-    private fun languageMatches(label: String, wanted: String): Boolean {
-        val l = label.trim().lowercase()
-        val w = wanted.trim().lowercase()
-        if (w.isEmpty() || w == "multi" || w == "auto") return true
-        if (l.contains(w)) return true
-        if (w == "english" && (l.contains("original") || l == "en")) return true
-        if (w == "japanese" && l.contains("original")) return true
-        return false
-    }
+    private fun languageMatches(label: String, wanted: String): Boolean =
+        AllPlayLanguages.strictlyMatches(label, wanted)
 
     private fun qualityRank(value: String): Int {
         val q = value.lowercase()

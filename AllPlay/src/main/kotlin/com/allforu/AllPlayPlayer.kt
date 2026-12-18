@@ -62,8 +62,8 @@ object AllPlayPlayer {
 
     private fun buildExtractor(link: AllPlayLink): ExtractorLink {
         val type = when {
-            link.url.contains(".m3u8", true) -> ExtractorLinkType.M3U8
-            link.url.contains(".mpd", true) -> ExtractorLinkType.DASH
+            link.format.equals("hls", true) || link.url.contains(".m3u8", true) -> ExtractorLinkType.M3U8
+            link.format.equals("dash", true) || link.url.contains(".mpd", true) -> ExtractorLinkType.DASH
             else -> ExtractorLinkType.VIDEO
         }
         val source = link.sourceName.ifBlank { "AllPlay" }

@@ -18,16 +18,31 @@ object AllPlayPrefs {
 
     val sections = listOf(SECTION_MOVIES, SECTION_SERIES, SECTION_ANIME)
 
-    val languages = listOf(
+    /** Full language catalogue (ISO-639 + Indian/regional languages) + Multi. */
+    val languages: List<String> = AllPlayLanguages.names + "Multi"
+
+    /** Compact chips shown directly on the detail page. */
+    val quickLanguages: List<String> = listOf(
         "Tamil",
         "English",
         "Hindi",
         "Telugu",
         "Malayalam",
         "Kannada",
+        "Bengali",
+        "Marathi",
+        "Urdu",
         "Spanish",
+        "French",
+        "German",
+        "Portuguese",
+        "Russian",
         "Japanese",
         "Korean",
+        "Chinese",
+        "Arabic",
+        "Turkish",
+        "Italian",
         "Multi"
     )
 
@@ -43,7 +58,10 @@ object AllPlayPrefs {
     fun languages(context: Context, section: String): LinkedHashSet<String> {
         val stored = prefs(context).getStringSet("langs_$section", null)
         val source = stored ?: defaultLanguages()
-        return LinkedHashSet(languages.filter { source.contains(it) }.ifEmpty { defaultLanguages() })
+        val known = languages.toSet()
+        val filtered = source.filter { it in known || AllPlayLanguages.info(it) != null }
+            .ifEmpty { defaultLanguages() }
+        return LinkedHashSet(filtered)
     }
 
     fun setLanguages(context: Context, section: String, selected: Set<String>) {

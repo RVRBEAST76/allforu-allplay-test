@@ -7,6 +7,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import java.net.URI
@@ -16,7 +18,8 @@ import java.util.concurrent.ConcurrentHashMap
 /**
  * Broad web discovery adapter.
  *
- * 1. Asks search engines (Google -> Bing -> DuckDuckGo fallback) for pages
+ * 1. Asks 11 search engines in parallel (Google, Bing HTML/RSS, Yahoo,
+ *    DuckDuckGo, Brave, Startpage, Ecosia, Mojeek, Qwant, Yandex) for pages
  *    matching the selected title / episode / language.
  * 2. Fetches candidate pages in parallel.
  * 3. Collects iframes, video/source tags, meta tags, JSON-LD and raw
@@ -114,7 +117,8 @@ class WebDiscoverySource(private val context: Context? = null) : AllPlaySource {
                         try {
                             resolveRef(ref, pageUrl, request, pageLanguage)
                         } catch (e: CancellationException) {
-                            throw e
+                            if (!currentCoroutineContext().isActive) throw e
+                            emptyList()
                         } catch (_: Exception) {
                             emptyList()
                         }
@@ -130,10 +134,10 @@ class WebDiscoverySource(private val context: Context? = null) : AllPlaySource {
     // ------------------------------------------------------------- search layer
 
     private fun buildQueries(request: AllPlayRequest): List<String> {
-        val titles = listOf(request.title, request.originalTitle)
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .distinct()
+        val title = request.title.trim()
+        val original = request.originalTitle.trim()
+        val first = title.ifBlank { original }
+        if (first.isBlank()) return emptyList()
         val ep = if (request.mediaType == "tv" || request.isAnime) {
             val s = request.season ?: 1
             val e = request.episode ?: 1
@@ -142,13 +146,18 @@ class WebDiscoverySource(private val context: Context? = null) : AllPlaySource {
         val language = request.languages.firstOrNull()
             ?.takeIf { it.isNotBlank() && !it.equals("Multi", true) && !it.equals("Auto", true) }
         val queries = ArrayList<String>()
-        for (title in titles.take(2)) {
-            if (language != null) queries.add("\"$title\"$ep $language watch online")
-            queries.add("\"$title\"$ep watch online free")
-            if (queries.size >= 2) break
+        if (language != null) {
+            queries.add("\"$first\"$ep $language watch online")
         }
-        if (queries.isEmpty()) queries.add("\"${request.title}\"$ep watch online")
-        return queries.distinct().take(2)
+        queries.add("\"$first\"$ep watch online free")
+        if (original.isNotBlank() && original != first) {
+            if (language != null) {
+                queries.add("\"$original\"$ep $language watch online")
+            } else {
+                queries.add("\"$original\"$ep watch online free")
+            }
+        }
+        return queries.distinct().take(3)
     }
 
     private suspend fun searchCached(query: String): List<SearchHit> {
@@ -168,11 +177,17 @@ class WebDiscoverySource(private val context: Context? = null) : AllPlaySource {
             "https://www.bing.com/search?q=$encoded&count=20&setlang=en",
             "https://www.bing.com/search?format=rss&q=$encoded&count=20",
             "https://search.yahoo.com/search?p=$encoded",
-            "https://html.duckduckgo.com/html/?q=$encoded"
+            "https://html.duckduckgo.com/html/?q=$encoded",
+            "https://search.brave.com/search?q=$encoded&source=web",
+            "https://www.startpage.com/sp/search?query=$encoded",
+            "https://www.ecosia.org/search?q=$encoded",
+            "https://www.mojeek.com/search?q=$encoded",
+            "https://www.qwant.com/?q=$encoded&t=web",
+            "https://yandex.com/search/?text=$encoded&lr=0"
         )
-        // Query Google / Bing HTML+RSS / Yahoo / DuckDuckGo together, not
-        // one-by-one: a blocked Google request costs one timeout instead of
-        // delaying the fallbacks.  Merge every engine's hits and de-duplicate.
+        // Query all engines together, not one-by-one: a blocked engine costs
+        // one timeout instead of delaying the fallbacks.  Merge every engine's
+        // hits and de-duplicate.
         return coroutineScope {
             engines.mapIndexed { index, engineUrl ->
                 async {
@@ -185,7 +200,8 @@ class WebDiscoverySource(private val context: Context? = null) : AllPlaySource {
                         if (response.code !in 200..299) emptyList()
                         else parseSearchResults(index, response.text)
                     } catch (e: CancellationException) {
-                        throw e
+                        if (!currentCoroutineContext().isActive) throw e
+                        emptyList()
                     } catch (e: Exception) {
                         Log.d("AllForU", "web search engine $index failed: ${e.message}")
                         emptyList()
@@ -208,6 +224,13 @@ class WebDiscoverySource(private val context: Context? = null) : AllPlaySource {
             0 -> doc.select("a[href]")
             1 -> doc.select("li.b_algo h2 a[href], li.b_algo a[href]").ifEmpty { doc.select("a[href]") }
             3 -> doc.select("div.algo h3 a[href], div.algo a[href], h3.title a[href], ol li h3 a[href]").ifEmpty { doc.select("h3 a[href]") }
+            4 -> doc.select("a.result__a[href], a.result__url[href]")
+            5 -> doc.select("div.snippet a[href], div.snippet-title a[href], a.heading-serpresult[href]").ifEmpty { doc.select("a[href]") }
+            6 -> doc.select("div.w-gl__result a[href], a.result-link[href], .w-gl__result-title a[href]").ifEmpty { doc.select("a[href]") }
+            7 -> doc.select("article.result a[href], a.result__link[href], .result a[href]").ifEmpty { doc.select("a[href]") }
+            8 -> doc.select("ul.results-standard li a.title[href], li a.title[href], h2 a[href]").ifEmpty { doc.select("a[href]") }
+            9 -> doc.select("article a[href], div.result a[href], .web-result a[href]").ifEmpty { doc.select("a[href]") }
+            10 -> doc.select("li.serp-item a[href], a.OrganicTitle-Link[href], h2 a[href]").ifEmpty { doc.select("a[href]") }
             else -> doc.select("a.result__a[href], a.result__url[href]")
         }
         val out = ArrayList<SearchHit>()
@@ -310,7 +333,8 @@ class WebDiscoverySource(private val context: Context? = null) : AllPlaySource {
                 text
             }
         } catch (e: CancellationException) {
-            throw e
+            if (!currentCoroutineContext().isActive) throw e
+            null
         } catch (_: Exception) {
             null
         }
@@ -329,9 +353,12 @@ class WebDiscoverySource(private val context: Context? = null) : AllPlaySource {
             val normalized = title.lowercase()
                 .replace(Regex("\\[[^\\]]*]"), " ")
                 .replace(Regex("\\([^)]*\\)"), " ")
-                .replace(Regex("[^a-z0-9\\s]"), " ")
+                .replace(Regex("[^\\p{L}\\p{N}\\s]"), " ")
             for (token in normalized.split(Regex("\\s+"))) {
-                if (token.length >= 4 && token !in STOP_WORDS) result.add(token)
+                val hasNonAscii = token.any { it.code > 127 }
+                if ((token.length >= 4 || (hasNonAscii && token.length >= 2)) && token !in STOP_WORDS) {
+                    result.add(token)
+                }
             }
         }
         return result.toList()
@@ -434,7 +461,8 @@ class WebDiscoverySource(private val context: Context? = null) : AllPlaySource {
                     language = pageLanguage,
                     quality = quality,
                     headers = AllPlayHostResolver.browserHeaders(pageUrl),
-                    referer = pageUrl
+                    referer = pageUrl,
+                    format = AllPlayHostResolver.mediaFormat(ref)
                 )
             )
         }
@@ -466,11 +494,14 @@ class WebDiscoverySource(private val context: Context? = null) : AllPlaySource {
     }
 
     private fun detectLanguage(pageText: String, request: AllPlayRequest): String {
-        val lower = pageText.lowercase()
-        return request.languages.firstOrNull { lang ->
-            val key = lang.trim().lowercase()
-            key.isNotBlank() && key != "multi" && key != "auto" && lower.contains(key)
-        }.orEmpty()
+        val detected = AllPlayLanguages.detect(pageText)
+        if (detected.isNotEmpty() && request.languages.isNotEmpty()) {
+            val selected = detected.firstOrNull { name ->
+                request.languages.any { wanted -> AllPlayLanguages.strictlyMatches(name, wanted) }
+            }
+            if (selected != null) return selected
+        }
+        return detected.take(2).joinToString(" / ")
     }
 
     private fun qualityFromUrl(url: String): String {
@@ -502,6 +533,7 @@ class WebDiscoverySource(private val context: Context? = null) : AllPlaySource {
 
         private val DENY_HOST_HINTS = listOf(
             "google.", "bing.com", "duckduckgo.com", "yandex.", "baidu.com",
+            "brave.com", "startpage.com", "ecosia.org", "mojeek.com", "qwant.com",
             "youtube.com", "youtu.be", "facebook.com", "fbcdn", "twitter.com",
             "x.com", "instagram.com", "tiktok.com", "pinterest.", "linkedin.com",
             "reddit.com", "wikipedia.org", "wikimedia.org", "amazon.", "amzn.",

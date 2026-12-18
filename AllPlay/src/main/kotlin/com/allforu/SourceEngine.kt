@@ -4,8 +4,11 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Source adapter contract for AllPlay.
@@ -53,7 +56,9 @@ data class AllPlayLink(
     val quality: String = "Auto",
     val headers: Map<String, String> = emptyMap(),
     val referer: String = "",
-    val subtitles: List<AllPlaySubtitle> = emptyList()
+    val subtitles: List<AllPlaySubtitle> = emptyList(),
+    /** "hls", "dash", "video" or blank when the player should infer from the URL. */
+    val format: String = ""
 )
 
 interface AllPlaySource {
@@ -90,41 +95,45 @@ object AllPlayEngine {
     }
 
     suspend fun resolve(request: AllPlayRequest): List<AllPlayLink> {
-        val preferred = request.languages.map { it.lowercase() }
-        // All sources run in parallel.  Within a source, candidates are also
-        // resolved in parallel (bounded by a small semaphore) and each one has
-        // its own timeout, so one slow/blocked website cannot throw away links
-        // that other websites already returned.
-        val all = coroutineScope {
+        // Discovery for every source runs in parallel.  Candidate resolution
+        // then shares one engine-wide semaphore: a source that returns many
+        // candidates (for example the installed AllForU adapter) gets the
+        // same fair concurrency as the smaller adapters, and one slow host
+        // cannot delay the links already resolving elsewhere.
+        val discovered: List<Pair<AllPlaySource, AllPlayCandidate>> = coroutineScope {
             sources().map { source ->
                 async {
                     try {
                         val candidates = withTimeoutOrNull(source.timeoutMs) {
                             source.find(request)
                         } ?: emptyList()
-                        if (candidates.isEmpty()) return@async emptyList()
-                        val gate = kotlinx.coroutines.sync.Semaphore(4)
-                        coroutineScope {
-                            candidates.map { candidate ->
-                                async {
-                                    gate.withPermit {
-                                        try {
-                                            withTimeoutOrNull(source.candidateTimeoutMs) {
-                                                source.resolve(candidate, request)
-                                            } ?: emptyList()
-                                        } catch (e: CancellationException) {
-                                            throw e
-                                        } catch (_: Exception) {
-                                            emptyList()
-                                        }
-                                    }
-                                }
-                            }.awaitAll().flatten()
-                        }
+                        candidates.map { source to it }
                     } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
+                        if (!currentCoroutineContext().isActive) throw e
                         emptyList()
+                    } catch (_: Throwable) {
+                        emptyList()
+                    }
+                }
+            }.awaitAll().flatten()
+        }
+        if (discovered.isEmpty()) return emptyList()
+
+        val gate = Semaphore(MAX_PARALLEL_CANDIDATES)
+        val all = coroutineScope {
+            discovered.map { (source, candidate) ->
+                async {
+                    gate.withPermit {
+                        try {
+                            withTimeoutOrNull(source.candidateTimeoutMs) {
+                                source.resolve(candidate, request)
+                            } ?: emptyList()
+                        } catch (e: CancellationException) {
+                            if (!currentCoroutineContext().isActive) throw e
+                            emptyList()
+                        } catch (_: Throwable) {
+                            emptyList()
+                        }
                     }
                 }
             }.awaitAll().flatten()
@@ -134,10 +143,12 @@ object AllPlayEngine {
             .filter { it.url.isNotBlank() }
             .distinctBy { it.url }
             .sortedWith(
-                compareByDescending<AllPlayLink> { linkScore(it, preferred, request.quality) }
+                compareByDescending<AllPlayLink> { linkScore(it, request.languages.toList(), request.quality) }
                     .thenBy { it.sourceName.lowercase() }
             )
     }
+
+    private const val MAX_PARALLEL_CANDIDATES = 16
 
     private fun linkScore(
         link: AllPlayLink,
@@ -147,9 +158,8 @@ object AllPlayEngine {
         val q = qualityRank(link.quality)
         var score = q
         if (preferredQuality != "Auto" && link.quality.equals(preferredQuality, true)) score += 10
-        val lang = link.language.lowercase()
-        if (preferred.any { lang.contains(it) || it.contains(lang) } && lang.isNotBlank()) score += 8
-        if (lang.contains("multi")) score += 3
+        if (preferred.any { AllPlayLanguages.strictlyMatches(link.language, it) }) score += 8
+        if (AllPlayLanguages.isNeutral(link.language)) score += 2
         return score
     }
 
